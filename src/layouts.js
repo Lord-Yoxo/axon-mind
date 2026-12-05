@@ -4,6 +4,7 @@
 
 import { TAU, GOLDEN, hash01, dayNumber, dayToDate, fmt, clamp, smoothstep } from './util.js';
 import { t, locale } from './i18n.js';
+import { cortexRegions, toWorld, CORTEX } from './cortex.js';
 
 export const VIEWS = [
   { key: 'brain', label: 'Cerveau', rot: 'spinY' },
@@ -14,6 +15,7 @@ export const VIEWS = [
   { key: 'flow', label: 'Flux', rot: 'sway' },
   { key: 'life', label: 'Lignes de vie', rot: 'sway' },
   { key: 'micro', label: 'Microscope', rot: 'spinZ' },
+  { key: 'galaxy', label: 'Galaxie', rot: 'spinY' },
 ];
 
 export const ROLE = {
@@ -41,6 +43,7 @@ export const ROLE = {
   RECORD: 22,
   BONE: 23,
   NERVE: 24,
+  NUCLEAR: 25, // noyau d'une cellule (Microscope) : bleuté, comme un noyau coloré au microscope
 };
 /** Rôles qui forment le corps (la « silhouette », masquée quand le curseur Anatomie est au minimum). */
 export const BODY_ROLES = new Set([ROLE.SPINE, ROLE.RIB, ROLE.SKIN, ROLE.NECK]);
@@ -65,6 +68,8 @@ export function computeLayout(key, model, D, aspect, opts = {}) {
       return layoutLife(model, D, aspect);
     case 'micro':
       return layoutMicro(model, D);
+    case 'galaxy':
+      return layoutGalaxy(model, D);
     default:
       return layoutBrain(model, D);
   }
@@ -217,6 +222,28 @@ function concentric(u, v) {
 }
 
 const fmtDayShort = (day) => dayToDate(day).toLocaleDateString(locale(), { day: '2-digit', month: '2-digit' });
+const fmtMonth = (day) => dayToDate(day).toLocaleDateString(locale(), { month: 'short', year: '2-digit' });
+
+/**
+ * Repères de dates lisibles sous un axe : le premier jour des mois (un sur deux ou trois si la
+ * période est longue), sinon un jour sur n. Rend [jour depuis le début, texte].
+ */
+function dateTicks(minDay, Dn, maxTicks = 18) {
+  const out = [];
+  if (Dn > 75) {
+    const months = [];
+    for (let d = 0; d < Dn; d++) if (dayToDate(minDay + d).getDate() === 1) months.push(d);
+    const every = Math.max(1, Math.ceil(months.length / maxTicks));
+    months.forEach((d, k) => {
+      if (k % every === 0) out.push([d, fmtMonth(minDay + d)]);
+    });
+    if (out.length >= 2) return out;
+    out.length = 0;
+  }
+  const step = Math.max(1, Math.ceil(Dn / maxTicks));
+  for (let d = 0; d < Dn; d += step) out.push([d, fmtDayShort(minDay + d)]);
+  return out;
+}
 const fmtDayLong = (day) => dayToDate(day).toLocaleDateString(locale(), { day: 'numeric', month: 'long' });
 
 /** Jours couverts (limité à deux ans pour garder une forme lisible). */
@@ -242,79 +269,23 @@ function smoothAt(p0, p1, p2, p3, t) {
 }
 
 // ---------------------------------------------------------------- 1. Cerveau
-// Un cerveau (les notes, groupées par dossier) posé sur une moelle épinière et un
-// torse de poussière : colonne vertébrale lumineuse, nervures, contour du corps.
-export const BRAIN = { A: 24, B: 33, C: 36, GAP: 2 };
+// Un vrai cerveau de poussière (cortex.js : lobes, sillons, cervelet, tronc cérébral), une
+// région par dossier, les notes posées dessus comme des étoiles ; il est posé sur une moelle
+// épinière et un torse de poussière : colonne vertébrale lumineuse, nervures, contour du corps.
+// B et C : anciennes demi-hauteur et demi-longueur du cerveau, qui règlent encore le cou et la moelle.
+export const BRAIN = { B: 33, C: 36 };
 
 function layoutBrain(model, D) {
   const L = base('brain', model, D);
   const { notes, groups } = model;
-  const { A, B, C, GAP } = BRAIN;
+  const { B, C } = BRAIN;
 
-  // Répartit les dossiers entre les deux hémisphères (le plus léger reçoit le suivant).
-  const hemi = [
-    { s: -1, total: 0, groups: [] },
-    { s: 1, total: 0, groups: [] },
-  ];
+  // Le cortex (cortex.js) : une région par dossier, les notes posées sur les crêtes de leur région.
+  const cx = cortexRegions(model);
+  L.pos.set(cx.notePos);
+  L.cortex = cx;
+  const anchors = cx.anchors;
   const bySize = [...groups].sort((a, b) => b.notes.length - a.notes.length || a.idx - b.idx);
-  for (const g of bySize) {
-    const h = hemi[0].total <= hemi[1].total ? hemi[0] : hemi[1];
-    h.groups.push(g);
-    h.total += g.notes.length;
-  }
-
-  // Point de la surface : carré → disque → demi-sphère → forme de cerveau plissée.
-  const surf = (u, v, s, rad) => {
-    const [dx, dy] = concentric(u, v);
-    const rho2 = Math.min(1, dx * dx + dy * dy);
-    const k = Math.sqrt(Math.max(0, 2 - rho2));
-    const x = 1 - rho2; // vers l'extérieur
-    const y = dy * k; // haut / bas
-    const z = dx * k; // avant / arrière
-    const temporal = Math.exp(-(((z - 0.12) / 0.4) ** 2) - (((y + 0.45) / 0.32) ** 2));
-    const fold =
-      1 + 0.05 * Math.sin(x * 11 + y * 7) * Math.sin(z * 9 - y * 8) + 0.03 * Math.sin(z * 19 + x * 13 + y * 5);
-    const r = rad * fold;
-    const X = x * (1 + 0.3 * temporal) * A * r;
-    let Y = y * B * r;
-    const Z = z * C * r * (1 - 0.06 * smoothstep(0.2, 1, -z) * Math.max(0, -y));
-    if (Y < 0) Y *= 0.74;
-    Y -= temporal * 0.16 * B * r;
-    Y -= smoothstep(0.3, 1, z) * 0.1 * B * Math.max(0, y);
-    return [s * (GAP + X), Y, Z, s * x, y, z];
-  };
-
-  const anchors = new Array(groups.length);
-  for (const h of hemi) {
-    if (!h.groups.length) continue;
-    const rects = squarify(
-      h.groups.map((g) => g.notes.length),
-      0,
-      0,
-      1,
-      1
-    );
-    h.groups.forEach((g, gk) => {
-      const [rx, ry, rw, rh] = rects[gk];
-      const n = g.notes.length;
-      const cols = Math.max(1, Math.round(Math.sqrt((n * rw) / Math.max(rh, 1e-6))));
-      const rows = Math.ceil(n / cols);
-      g.notes.forEach((ni, k) => {
-        const seed = notes[ni].seed;
-        const col = k % cols;
-        const row = Math.floor(k / cols);
-        const u = rx + ((col + 0.5 + (hash01(seed, 1) - 0.5) * 0.8) / cols) * rw;
-        const v = ry + ((row + 0.5 + (hash01(seed, 2) - 0.5) * 0.8) / rows) * rh;
-        const p = surf(u, v, h.s, 0.86 + 0.14 * hash01(seed, 3));
-        L.pos[ni * 3] = p[0];
-        L.pos[ni * 3 + 1] = p[1];
-        L.pos[ni * 3 + 2] = p[2];
-      });
-      const c = surf(rx + rw / 2, ry + rh / 2, h.s, 1.12);
-      const inner = surf(rx + rw / 2, ry + rh / 2, h.s, 0.78);
-      anchors[g.idx] = { p: c.slice(0, 3), n: c.slice(3, 6), inner: inner.slice(0, 3) };
-    });
-  }
 
   // Noms (affichés seulement si « Étiquettes » est sur « Toujours » : la vidéo n'en montre pas).
   const maxN = Math.max(1, ...groups.map((g) => g.notes.length));
@@ -325,9 +296,9 @@ function layoutBrain(model, D) {
     L.labels.push({
       text: g.short,
       sub: String(g.notes.length),
-      x: a.p[0],
-      y: a.p[1],
-      z: a.p[2],
+      x: a.p[0] + a.n[0] * 4,
+      y: a.p[1] + a.n[1] * 4,
+      z: a.p[2] + a.n[2] * 4,
       n: a.n,
       align: 'center',
       weight: Math.sqrt(g.notes.length / maxN),
@@ -361,16 +332,14 @@ function layoutBrain(model, D) {
   // Répartition de la poussière (rôle choisi au hasard pour que tout préfixe reste représentatif).
   const N = notes.length;
   const shares = [
-    [ROLE.FILAMENT, 0.08],
+    [ROLE.FILAMENT, 0.1],
     [ROLE.RECORD, N ? 0.37 : 0],
-    [ROLE.SPINE, 0.03],
-    [ROLE.BONE, 0.08],
-    [ROLE.NERVE, 0.06],
-    [ROLE.SKIN, 0.14],
+    [ROLE.SPINE, 0.05],
+    [ROLE.BONE, 0.11],
+    [ROLE.NERVE, 0.05],
+    [ROLE.SKIN, 0.1],
     [ROLE.NECK, 0.04],
-    [ROLE.CEREBELLUM, 0.07],
-    [ROLE.STEM, 0.03],
-    [ROLE.HAZE, 0.1],
+    [ROLE.HAZE, 0.18],
   ];
   const cdf = [];
   let acc = 0;
@@ -564,6 +533,57 @@ function layoutBrain(model, D) {
     L.skelLines.set(sg, k * 6);
     L.skelKind[k * 2] = L.skelKind[k * 2 + 1] = k < segs.bone.length ? 0 : 1;
   });
+  // Squelette en poussière d'étoiles (comme le cerveau) : des grains à la surface de chaque os (un tube
+  // fin), et de vraies vertèbres le long de la colonne (corps en anneau, apophyses épineuse et transverses).
+  const BP = [];
+  const BN = [];
+  let bs = 0;
+  const tube = (a, b, r, n) => {
+    const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const len = Math.hypot(d[0], d[1], d[2]) || 1;
+    const t0 = [d[0] / len, d[1] / len, d[2] / len];
+    const ref = Math.abs(t0[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    let u = [t0[1] * ref[2] - t0[2] * ref[1], t0[2] * ref[0] - t0[0] * ref[2], t0[0] * ref[1] - t0[1] * ref[0]];
+    const ul = Math.hypot(u[0], u[1], u[2]) || 1;
+    u = u.map((x) => x / ul);
+    const v = [t0[1] * u[2] - t0[2] * u[1], t0[2] * u[0] - t0[0] * u[2], t0[0] * u[1] - t0[1] * u[0]];
+    for (let k = 0; k < n; k++) {
+      const sAlong = hash01(bs, 961);
+      const phi = TAU * hash01(bs, 962);
+      bs++;
+      const nx = u[0] * Math.cos(phi) + v[0] * Math.sin(phi);
+      const ny = u[1] * Math.cos(phi) + v[1] * Math.sin(phi);
+      const nz = u[2] * Math.cos(phi) + v[2] * Math.sin(phi);
+      BP.push(a[0] + d[0] * sAlong + nx * r, a[1] + d[1] * sAlong + ny * r, a[2] + d[2] * sAlong + nz * r);
+      BN.push(nx, ny, nz);
+    }
+  };
+  for (const sg of segs.bone) {
+    const len = Math.hypot(sg[3] - sg[0], sg[4] - sg[1], sg[5] - sg[2]);
+    tube([sg[0], sg[1], sg[2]], [sg[3], sg[4], sg[5]], 1.0, Math.max(2, Math.round(len * 12)));
+  }
+  const nVert = Math.floor((neckTop - bottom - 6) / 6.5);
+  for (let k = 0; k < nVert; k++) {
+    const yc = neckTop - (k + 0.5) * 6.5;
+    const c0 = spineAt(yc);
+    // La vertèbre entoure la moelle (la « mémoire ») comme un vrai canal vertébral.
+    const sv = clamp((yc - cordTop) / (cordBot - cordTop), 0, 1);
+    const neckV = 0.22 + 0.78 * smoothstep(0.02, 0.2, sv);
+    const r = 9.6 * (1 - 0.6 * sv) * 0.95 * neckV + 1.4;
+    // Corps de la vertèbre : un court cylindre autour de la moelle.
+    const nBody = Math.round(50 + 16 * r);
+    for (let j = 0; j < nBody; j++) {
+      const phi = TAU * hash01(bs, 963);
+      const h = (hash01(bs, 964) - 0.5) * 3.2;
+      bs++;
+      BP.push(c0[0] + Math.cos(phi) * r, c0[1] + h, c0[2] + Math.sin(phi) * r * 0.8);
+      BN.push(Math.cos(phi), 0, Math.sin(phi));
+    }
+    // Apophyse épineuse (vers l'arrière et le bas) et apophyses transverses (sur les côtés).
+    tube([c0[0], c0[1], c0[2] - r * 0.8], [c0[0], c0[1] - 2.4, c0[2] - r * 0.8 - 5], 0.7, 40);
+    for (const sd of [-1, 1]) tube([c0[0] + sd * r * 0.85, c0[1], c0[2] - r * 0.3], [c0[0] + sd * (r + 4), c0[1] + 0.5, c0[2] - r * 0.5], 0.6, 28);
+  }
+  L.boneDust = { pos: new Float32Array(BP), nrm: new Float32Array(BN) };
   const onSeg = (list, c, i, salt) => {
     const sg = list[pickCdf(c, hash01(i, salt))];
     const u = hash01(i, salt + 1);
@@ -590,8 +610,10 @@ function layoutBrain(model, D) {
         // Vertèbres : des anneaux plus larges et plus lumineux à intervalle régulier.
         const yy = c0[1];
         const vert = Math.pow(Math.max(0, Math.cos((yy / 7.2) * TAU)), 6);
-        const flare = s < 0.1 ? 1 + 1.25 * (1 - s / 0.1) ** 2 : 1; // le tronc cérébral s'évase sous le cerveau
-        const R = 9.6 * (1 - 0.6 * s) * (0.82 + 0.5 * vert) * flare;
+        // Sous le tronc cérébral (dessiné par le cortex), la moelle part fine, dans son prolongement,
+        // puis prend son épaisseur : plus de paquet d'étoiles collé sous le cerveau.
+        const neck = 0.22 + 0.78 * smoothstep(0.02, 0.2, s);
+        const R = 9.6 * (1 - 0.6 * s) * (0.82 + 0.5 * vert * neck) * neck;
         const rr = R * Math.pow(hash01(i, 62), 0.6);
         const a = TAU * hash01(i, 63);
         x = c0[0] + Math.cos(a) * rr;
@@ -633,11 +655,12 @@ function layoutBrain(model, D) {
           continue;
         }
         const t = hash01(i, 17);
-        const p0 = [0, neckTop + 2, -C * 0.18];
+        // Faisceaux de substance blanche : du tronc cérébral vers chaque région, en éventail.
+        const p0 = toWorld(0, -0.3, -0.16);
         const p2 = a.inner;
-        const p1 = [p2[0] * 0.15, -B * 0.15, p2[2] * 0.2 - C * 0.08];
+        const p1 = [p2[0] * 0.25, p0[1] + (p2[1] - p0[1]) * 0.55, p2[2] * 0.3 + p0[2] * 0.4];
         const mt = 1 - t;
-        const j = 0.9 * (0.4 + t);
+        const j = 2.6 * (0.4 + t);
         x = mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0] + (hash01(i, 18) - 0.5) * j;
         y = mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1] + (hash01(i, 19) - 0.5) * j;
         z = mt * mt * p0[2] + 2 * mt * t * p1[2] + t * t * p2[2] + (hash01(i, 20) - 0.5) * j;
@@ -645,12 +668,16 @@ function layoutBrain(model, D) {
         break;
       }
       case ROLE.SPINE: {
-        y = neckTop - hash01(i, 21) * (neckTop - bottom - 6);
-        const vert = Math.cos(((y - neckTop) / 6.5) * TAU);
-        const r = (y > neckBot ? 1.6 : 2.4) * (0.4 + 0.6 * hash01(i, 22)) * (vert > 0.55 ? 1.6 : 0.8);
+        // Vertèbres : des anneaux nets, bien séparés, autour de la moelle (plus petits au cou).
+        const nV = Math.floor((neckTop - bottom - 6) / 6.5);
+        const kV = Math.floor(hash01(i, 21) * nV);
+        const yc = neckTop - (kV + 0.5) * 6.5;
+        y = yc + (hash01(i, 22) - 0.5) * 2.4;
+        const r = (yc > neckBot ? 2.2 : 3.4) * (0.82 + 0.18 * hash01(i, 24));
         const a = TAU * hash01(i, 23);
-        x = Math.cos(a) * r;
-        z = Math.sin(a) * r * 0.7 - (y < shoulder ? 4 : 1);
+        const c0 = spineAt(yc);
+        x = c0[0] + Math.cos(a) * r;
+        z = c0[2] + Math.sin(a) * r * 0.75;
         break;
       }
       case ROLE.RIB: {
@@ -740,14 +767,15 @@ function layoutBrain(model, D) {
   L.shellLines = new Float32Array(seg);
 
   // Cadrage : le cerveau en haut, la moelle file vers le bas de l'écran (comme la vidéo).
-  L.frame = { center: [0, -92, 0], width: 190, height: 258, depth: 70 };
-  L.frameNear = { center: [0, 0, 0], width: 108, height: 86, depth: 90 };
-  L.body = { top: B, bottom };
+  L.frame = { center: [0, -86, 0], width: 190, height: 282, depth: 70 };
+  L.frameNear = { center: [0, CORTEX.Y - 4, 0], width: 84, height: 66, depth: 76 };
+  // top : repère des dégradés du corps (inchangé) ; join : là où les faisceaux se rejoignent.
+  L.body = { top: B, bottom, join: toWorld(0, -0.3, -0.16)[1] };
   L.camDir = [0, 0.06, 1];
   // Liens discrets : des dizaines de milliers de traits superposés dans un petit cerveau le blanchissent vite.
   // Les fibres lumineuses (une sélection de liens) font le travail des filaments.
-  L.linkFactor = 0.25;
-  L.sizeMul = 0.6;
+  L.linkFactor = 0.14;
+  L.sizeMul = 0.4;
   L.drift = 0.25;
   L.question = t('q.brain');
   L.answer = t('a.brain', { n: fmt(notes.length), g: fmt(groups.length) });
@@ -868,6 +896,29 @@ function layoutMolecule(model, D) {
       }
     }
   }
+  // Lisible de face : les amas sont étalés dans le plan de l'écran (peu de profondeur), puis on les
+  // écarte à l'écran pour qu'aucune nébuleuse ne passe devant une autre (et que leurs noms ne se cachent pas).
+  const RV = SIG.map((sg) => sg * 2.05); // rayon visible d'un amas (sa brume comprise)
+  for (let i = 0; i < G; i++) P[i * 3 + 2] *= 0.45;
+  for (let it = 0; it < 90; it++) {
+    let moved = false;
+    for (let i = 0; i < G; i++) {
+      for (let j = i + 1; j < G; j++) {
+        const dx = P[j * 3] - P[i * 3];
+        const dy = P[j * 3 + 1] - P[i * 3 + 1];
+        const d = Math.hypot(dx, dy) + 1e-6;
+        const minD = (RV[i] + RV[j]) * 1.28 + 8;
+        if (d >= minD) continue;
+        const push = (minD - d) / 2 / d;
+        P[i * 3] -= dx * push;
+        P[i * 3 + 1] -= dy * push * 0.8;
+        P[j * 3] += dx * push;
+        P[j * 3 + 1] += dy * push * 0.8;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
   // Recentrage.
   let cx = 0,
     cy = 0,
@@ -880,14 +931,29 @@ function layoutMolecule(model, D) {
   cx /= G || 1;
   cy /= G || 1;
   cz /= G || 1;
+  // Centre de la boîte qui contient tous les amas (sinon un gros dossier décale tout d'un côté).
+  if (G) {
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let y0 = Infinity;
+    let y1 = -Infinity;
+    for (let i = 0; i < G; i++) {
+      x0 = Math.min(x0, P[i * 3] - RV[i]);
+      x1 = Math.max(x1, P[i * 3] + RV[i]);
+      y0 = Math.min(y0, P[i * 3 + 1] - RV[i]);
+      y1 = Math.max(y1, P[i * 3 + 1] + RV[i]);
+    }
+    cx = (x0 + x1) / 2;
+    cy = (y0 + y1) / 2;
+  }
   let ext = 1,
     extY = 1;
   for (let i = 0; i < G; i++) {
     P[i * 3] -= cx;
     P[i * 3 + 1] -= cy;
     P[i * 3 + 2] -= cz;
-    ext = Math.max(ext, Math.hypot(P[i * 3], P[i * 3 + 2]) + R[i]);
-    extY = Math.max(extY, Math.abs(P[i * 3 + 1]) + R[i]);
+    ext = Math.max(ext, Math.abs(P[i * 3]) + RV[i]);
+    extY = Math.max(extY, Math.abs(P[i * 3 + 1]) + RV[i]);
   }
 
   // Notes en nuage (loi normale) : les plus liées au cœur, les autres de plus en plus loin.
@@ -916,7 +982,7 @@ function layoutMolecule(model, D) {
         text: g.short,
         sub: String(g.notes.length),
         x: P[gi * 3],
-        y: P[gi * 3 + 1] + R[gi] + 3,
+        y: P[gi * 3 + 1] + RV[gi] * 0.75 + 2,
         z: P[gi * 3 + 2],
         align: 'above',
         weight: Math.sqrt(g.notes.length / maxN),
@@ -950,7 +1016,7 @@ function layoutMolecule(model, D) {
       const b = ballPoint(i, 69, 1);
       L.dustPos[o] = b[0] * ext * 1.15;
       L.dustPos[o + 1] = b[1] * extY * 1.25;
-      L.dustPos[o + 2] = b[2] * ext * 1.15;
+      L.dustPos[o + 2] = b[2] * ext * 0.6;
       L.dustRole[i] = ROLE.HAZE;
     } else {
       hazeSphere(i, L.dustPos, o);
@@ -958,8 +1024,13 @@ function layoutMolecule(model, D) {
     }
   }
 
-  L.frame = { center: [0, 0, 0], width: ext * 2, height: extY * 2 + 10, depth: ext * 1.4 };
-  L.camDir = [0.12, 0.22, 1];
+  // Les plus gros dossiers d'abord : quand deux noms se gênent, c'est le plus petit qui s'efface.
+  L.labels.sort((a, b) => b.weight - a.weight);
+  L.declutter = true;
+  L.frame = { center: [0, 0, 0], width: ext * 2 + 16, height: extY * 2 + 22, depth: ext * 0.6 };
+  L.camDir = [0.05, 0.14, 1];
+  // Un balancement lent plutôt qu'un tour complet : les nébuleuses ne passent jamais l'une devant l'autre.
+  L.rot = 'swayWide';
   L.linkFactor = 0.4;
   L.sizeMul = 1.05;
   L.drift = 0.3;
@@ -1016,17 +1087,30 @@ function layoutMicro(model, D) {
   const dish = ext + 9;
   const cz = (gi) => (hash01(gi, 801) - 0.5) * rad[gi] * 0.5; // un peu de relief
 
-  // Notes : réparties uniformément dans le volume de leur cellule (une bille pleine de points).
+  // Forme de chaque cellule : aplatie (comme une cellule en culture), au contour un peu irrégulier,
+  // avec un noyau ovale décentré.
+  const rhoAt = (gi, th) => rad[gi] * (1 + 0.08 * Math.sin(3 * th + TAU * hash01(gi, 838)) + 0.05 * Math.sin(5 * th + TAU * hash01(gi, 839)));
+  const half = (gi) => rad[gi] * 0.3;
+  const nucOf = (gi) => ({
+    x: (hash01(gi, 832) - 0.5) * rad[gi] * 0.3,
+    y: (hash01(gi, 833) - 0.5) * rad[gi] * 0.3,
+    rx: rad[gi] * 0.34,
+    ry: rad[gi] * 0.26,
+    a: TAU * hash01(gi, 840),
+  });
+  // Point d'un disque bombé (le dôme de la cellule) : z selon la distance au bord.
+  const dome = (gi, r, rho, h) => cz(gi) + (h - 0.5) * 1.6 * half(gi) * Math.sqrt(Math.max(0, 1 - (r / rho) ** 2));
+
+  // Notes : dans le cytoplasme de leur cellule (des points nets, comme des grains sous l'objectif).
   groups.forEach((g, gi) => {
     for (const ni of g.notes) {
       const s = notes[ni].seed;
-      const u = 2 * hash01(s, 811) - 1;
-      const a = TAU * hash01(s, 812);
-      const rr = rad[gi] * 0.9 * Math.cbrt(hash01(s, 813));
-      const q = Math.sqrt(1 - u * u);
-      L.pos[ni * 3] = P[gi * 2] + Math.cos(a) * q * rr;
-      L.pos[ni * 3 + 1] = P[gi * 2 + 1] + u * rr;
-      L.pos[ni * 3 + 2] = cz(gi) + Math.sin(a) * q * rr;
+      const th = TAU * hash01(s, 812);
+      const rho = rhoAt(gi, th);
+      const rr = rho * 0.86 * Math.sqrt(hash01(s, 813));
+      L.pos[ni * 3] = P[gi * 2] + Math.cos(th) * rr;
+      L.pos[ni * 3 + 1] = P[gi * 2 + 1] + Math.sin(th) * rr;
+      L.pos[ni * 3 + 2] = dome(gi, rr, rho, hash01(s, 811));
     }
   });
 
@@ -1040,15 +1124,68 @@ function layoutMicro(model, D) {
     if (G && r < 0.78) {
       const gi = pickCdf(cdfA, hash01(i, 822));
       L.dustGroup[i] = gi;
-      const nucleus = r < 0.16;
-      const u = 2 * hash01(i, 823) - 1;
-      const a = TAU * hash01(i, 824);
-      const q = Math.sqrt(1 - u * u);
-      const rr = nucleus ? rad[gi] * 0.24 * Math.cbrt(hash01(i, 825)) : rad[gi] * (0.97 + 0.06 * hash01(i, 825));
-      L.dustPos[o] = P[gi * 2] + Math.cos(a) * q * rr;
-      L.dustPos[o + 1] = P[gi * 2 + 1] + u * rr;
-      L.dustPos[o + 2] = cz(gi) + Math.sin(a) * q * rr;
-      L.dustRole[i] = nucleus ? ROLE.NUCLEUS : ROLE.RINGFILL; // membrane bien visible
+      // Une vraie cellule au microscope : membrane nette (le contour), cytoplasme léger, noyau ovale bleuté
+      // (enveloppe + chromatine), nucléole dense, mitochondries allongées.
+      const part = r / 0.78;
+      const R0 = rad[gi];
+      const cx0 = P[gi * 2];
+      const cy0 = P[gi * 2 + 1];
+      const h1 = hash01(i, 823);
+      const h2 = hash01(i, 824);
+      const h3 = hash01(i, 825);
+      let x = cx0;
+      let y = cy0;
+      let z = cz(gi);
+      if (part < 0.42) {
+        const th = TAU * h1;
+        const rr = rhoAt(gi, th) * (0.99 + 0.02 * h2);
+        x += Math.cos(th) * rr;
+        y += Math.sin(th) * rr;
+        z += (h3 - 0.5) * half(gi) * 0.35;
+        L.dustRole[i] = ROLE.RINGFILL;
+      } else if (part < 0.56) {
+        const th = TAU * h1;
+        const rho = rhoAt(gi, th);
+        const rr = rho * 0.96 * Math.sqrt(h2);
+        x += Math.cos(th) * rr;
+        y += Math.sin(th) * rr;
+        z = dome(gi, rr, rho, h3);
+        L.dustRole[i] = ROLE.ORBIT;
+      } else if (part < 0.8) {
+        const nu = nucOf(gi);
+        const th = TAU * h1;
+        const inner = part >= 0.7; // chromatine (dedans) ou enveloppe (le bord)
+        const k = inner ? 0.88 * Math.sqrt(h2) : 0.98 + 0.04 * h2;
+        const ex = Math.cos(th) * nu.rx * k;
+        const ey = Math.sin(th) * nu.ry * k;
+        x += nu.x + ex * Math.cos(nu.a) - ey * Math.sin(nu.a);
+        y += nu.y + ex * Math.sin(nu.a) + ey * Math.cos(nu.a);
+        z += half(gi) * 0.35 + (h3 - 0.5) * half(gi) * (inner ? 0.5 : 0.25);
+        L.dustRole[i] = ROLE.NUCLEAR;
+      } else if (part < 0.85) {
+        const nu = nucOf(gi);
+        const th = TAU * h1;
+        const rr = R0 * 0.085 * Math.sqrt(h2);
+        x += nu.x + R0 * 0.06 + Math.cos(th) * rr;
+        y += nu.y - R0 * 0.03 + Math.sin(th) * rr;
+        z += half(gi) * 0.45;
+        L.dustRole[i] = ROLE.NUCLEUS;
+      } else {
+        // Mitochondries : 7 petits bâtonnets par cellule, dans le cytoplasme.
+        const k = Math.floor(h1 * 7);
+        const oa = TAU * hash01(gi * 11 + k, 835);
+        const od = R0 * (0.55 + 0.25 * hash01(gi * 11 + k, 836));
+        const dir = TAU * hash01(gi * 11 + k, 837);
+        const along = (h2 - 0.5) * R0 * 0.2;
+        const across = (h3 - 0.5) * R0 * 0.05;
+        x += Math.cos(oa) * od + Math.cos(dir) * along - Math.sin(dir) * across;
+        y += Math.sin(oa) * od + Math.sin(dir) * along + Math.cos(dir) * across;
+        z += half(gi) * 0.2;
+        L.dustRole[i] = ROLE.RINGFILL;
+      }
+      L.dustPos[o] = x;
+      L.dustPos[o + 1] = y;
+      L.dustPos[o + 2] = z;
     } else if (r < 0.88) {
       // Bord de la boîte de Petri : un anneau fin.
       const a = TAU * hash01(i, 826);
@@ -1073,21 +1210,24 @@ function layoutMicro(model, D) {
 
   // Noms encadrés au-dessus des plus grosses cellules.
   const maxN = Math.max(1, ...groups.map((g) => g.notes.length));
-  for (const gi of order.slice(0, 16)) {
+  for (const gi of order.slice(0, 24)) {
     const g = groups[gi];
     L.labels.push({
       text: g.short,
-      sub: String(g.notes.length),
+      sub: t(g.notes.length === 1 ? 'diveOne' : 'diveCount', { n: fmt(g.notes.length) }),
       x: P[gi * 2],
-      y: P[gi * 2 + 1] + rad[gi] + 1.5,
+      y: P[gi * 2 + 1] - rad[gi] * 1.08 - 1,
       z: cz(gi),
-      align: 'above',
+      align: 'below',
       weight: Math.sqrt(g.notes.length / maxN),
-      kind: 'box',
+      kind: 'group',
       gi,
     });
   }
 
+  // Les plus grosses cellules d'abord : quand deux noms se gênent, le plus petit s'efface.
+  L.labels.sort((a, b) => b.weight - a.weight);
+  L.declutter = true;
   // Vue de biais : la boîte paraît moins haute que large, on cadre plus serré.
   L.frame = { center: [0, 0, 0], width: dish * 2 + 6, height: dish * 1.55, depth: 20 };
   L.camDir = [0, -0.55, 1]; // vue de biais, comme une boîte posée sous l'objectif
@@ -1138,6 +1278,10 @@ function layoutGrid(model, D, aspect) {
   const { cols, W, H } = best;
   const x0 = -W / 2;
   const y0 = H / 2;
+  // Relief : chaque note se soulève selon sa taille (les plus grosses notes sortent de la grille).
+  const sizes = model.notes.map((n) => n.size || 0).sort((a, b) => a - b);
+  const bigSize = Math.max(1, sizes[Math.floor(sizes.length * 0.97)] || 1);
+  const lift = (ni) => 0.4 + 6 * Math.sqrt(Math.min(1, (model.notes[ni].size || 0) / bigSize));
   cols.forEach((col, ci) => {
     const bx = x0 + ci * (blockW + COL_GAP) + LABEL_W;
     let cursor = 0;
@@ -1145,7 +1289,7 @@ function layoutGrid(model, D, aspect) {
       b.g.notes.forEach((ni, k) => {
         L.pos[ni * 3] = bx + (k % C) * s;
         L.pos[ni * 3 + 1] = y0 - (cursor + Math.floor(k / C)) * s;
-        L.pos[ni * 3 + 2] = 0;
+        L.pos[ni * 3 + 2] = lift(ni);
       });
       L.labels.push({
         text: b.g.short,
@@ -1178,8 +1322,9 @@ function layoutGrid(model, D, aspect) {
   }
 
   const big = [...groups].sort((a, b) => b.notes.length - a.notes.length)[0];
-  L.frame = { center: [0, 0, 0], width: W + 20, height: H + 14, depth: 0 };
-  L.camDir = [0, 0, 1];
+  L.frame = { center: [0, 0, 0], width: W + 44, height: H + 24, depth: 6 };
+  // Vue un peu de biais, pour voir le relief.
+  L.camDir = [0.08, -0.26, 1];
   L.linkFactor = 0;
   L.sizeMul = 0.62;
   L.drift = 0.08;
@@ -1234,10 +1379,9 @@ function layoutCurve(model, D, aspect) {
   });
 
   // Dates inclinées sous l'axe, pic, liste des dossiers à droite (comme dans la vidéo).
-  const step = Math.max(1, Math.ceil(Dn / 40));
-  for (let d = 0; d < Dn; d += step) {
+  for (const [d, txt] of dateTicks(minDay, Dn)) {
     L.labels.push({
-      text: (clipped && d === 0 ? '≤ ' : '') + fmtDayShort(minDay + d),
+      text: (clipped && d === 0 ? '≤ ' : '') + txt,
       x: centerX(d),
       y: yb - 3,
       z: 0,
@@ -1400,7 +1544,7 @@ function layoutSlices(model, D) {
   }
 
   const big = [...groups].sort((a, b) => b.notes.length - a.notes.length)[0];
-  L.frame = { center: [0, 0, 0], width: 2 * R + 230, height: 2 * R + 190, depth: 0 };
+  L.frame = { center: [0, 0, 0], width: 2 * R + 150, height: 2 * R + 90, depth: 0 };
   L.camDir = [0, 0, 1];
   L.rot = 'spinZ';
   L.linkFactor = 0;
@@ -1733,9 +1877,10 @@ function layoutLife(model, D, aspect) {
   const d1 = notes.map((_, i) => Math.max(dm[i], dc[i]));
   const { minDay, maxDay, Dn, clipped } = daySpan(d0.concat(d1));
   const G = Math.max(1, groups.length);
-  const rowH = 3.2;
+  // Hauteur des lignes : assez pour remplir l'écran (au lieu d'une bande fine au milieu).
+  const W = clamp(G * 3.2 * aspect * 0.8, 170, 760);
+  const rowH = clamp(((W + 110) / Math.max(0.6, aspect) * 0.72 - 22) / G, 3.2, 10);
   const H = G * rowH;
-  const W = clamp(H * aspect * 0.8, 170, 760);
   const dayW = W / Dn;
   const x0 = -W / 2;
   const rowY = (g) => H / 2 - (g + 0.5) * rowH;
@@ -1776,10 +1921,9 @@ function layoutLife(model, D, aspect) {
       gi,
     });
   });
-  const step = Math.max(1, Math.ceil(Dn / 40));
-  for (let d = 0; d < Dn; d += step) {
+  for (const [d, txt] of dateTicks(minDay, Dn)) {
     L.labels.push({
-      text: (clipped && d === 0 ? '≤ ' : '') + fmtDayShort(minDay + d),
+      text: (clipped && d === 0 ? '≤ ' : '') + txt,
       x: xOf(minDay + d),
       y: -H / 2 - 3,
       z: 0,
@@ -1838,3 +1982,195 @@ function layoutLife(model, D, aspect) {
   return L;
 }
 
+// --------------------------------------------------------------- 9. Galaxie
+// Une nébuleuse en orbites : le plus gros dossier forme un noyau dense et lumineux (un disque d'étoiles
+// reliées par leurs liens, un point blanc au centre) ; chaque autre dossier a son anneau d'orbite, fin et
+// incliné, ses notes posées en arc sur l'anneau et son nom à côté (« Journal · 20 notes »). Teinte bleu
+// glacé, nébuleuse violette en fond (réglées par la vue).
+function layoutGalaxy(model, D) {
+  const L = base('galaxy', model, D);
+  const { notes, groups } = model;
+  const order = [...groups].filter((g) => g.notes.length).sort((a, b) => b.notes.length - a.notes.length || a.idx - b.idx);
+  const core = order[0];
+  const nCore = core ? core.notes.length : 1;
+  // Un gros noyau (environ un tiers de l'écran, comme l'exemple), des anneaux bien espacés autour.
+  const Rc = 26 + 6 * Math.cbrt(nCore);
+  const gap = clamp(Rc * 0.34, 11, 28);
+  const rings = [];
+  const ringOf = new Map();
+  // Repère de chaque anneau : rayon, inclinaison et orientation propres (les orbites se croisent en 3D).
+  order.slice(1).forEach((g, k) => {
+    const r = Rc * 1.4 + (k + 0.5) * gap;
+    const inc = (hash01(g.idx, 171) - 0.5) * 1.15;
+    const node = TAU * hash01(g.idx, 172);
+    // e1 : dans le plan du disque ; e2 : e1 tourné de 90° puis incliné.
+    const e1 = [Math.cos(node), 0, Math.sin(node)];
+    const p2 = [-Math.sin(node), 0, Math.cos(node)];
+    const e2 = [p2[0] * Math.cos(inc), Math.sin(inc), p2[2] * Math.cos(inc)];
+    const ring = { gi: g.idx, r, e1, e2, phase: TAU * hash01(g.idx, 173) };
+    rings.push(ring);
+    ringOf.set(g.idx, ring);
+  });
+  const onRing = (ring, th, dr = 0, dz = 0) => {
+    const r = ring.r + dr;
+    const c = Math.cos(th);
+    const sn = Math.sin(th);
+    // Normale de l'anneau (pour un léger écart hors du plan).
+    const e1 = ring.e1;
+    const e2 = ring.e2;
+    const nx = e1[1] * e2[2] - e1[2] * e2[1];
+    const ny = e1[2] * e2[0] - e1[0] * e2[2];
+    const nz = e1[0] * e2[1] - e1[1] * e2[0];
+    return [r * (c * e1[0] + sn * e2[0]) + nx * dz, r * (c * e1[1] + sn * e2[1]) + ny * dz, r * (c * e1[2] + sn * e2[2]) + nz * dz];
+  };
+  // Noyau : les notes du plus gros dossier en disque, les plus liées au centre.
+  if (core) {
+    const list = [...core.notes].sort((a, b) => notes[b].deg - notes[a].deg || a - b);
+    list.forEach((ni, k) => {
+      const seed = notes[ni].seed;
+      const u = (k + 0.5) / list.length;
+      const rr = Rc * Math.pow(u, 0.62) * (0.85 + 0.3 * hash01(seed, 174));
+      const th = TAU * hash01(seed, 175);
+      L.pos[ni * 3] = Math.cos(th) * rr;
+      L.pos[ni * 3 + 1] = (hash01(seed, 176) - 0.5) * Rc * 0.62 * Math.sqrt(1 - Math.min(0.96, (rr / Rc) ** 2));
+      L.pos[ni * 3 + 2] = Math.sin(th) * rr;
+    });
+    L.labels.push({
+      text: core.short,
+      sub: t(nCore === 1 ? 'diveOne' : 'diveCount', { n: fmt(nCore) }),
+      x: Rc * 0.95,
+      y: 0,
+      z: 0,
+      align: 'center',
+      weight: 1,
+      kind: 'group',
+      gi: core.idx,
+    });
+  }
+  // Anneaux : les notes en arc (plus long pour un gros dossier), le nom au milieu de l'arc.
+  for (const ring of rings) {
+    const g = groups[ring.gi];
+    const list = [...g.notes].sort((a, b) => (notes[a].first || 0) - (notes[b].first || 0) || a - b);
+    const n = list.length;
+    const span = clamp(0.5 + n * 0.11, 0.6, 5.6);
+    list.forEach((ni, k) => {
+      const seed = notes[ni].seed;
+      const th = ring.phase + ((k + 0.5) / n - 0.5) * span + (hash01(seed, 177) - 0.5) * 0.05;
+      const p = onRing(ring, th, (hash01(seed, 178) - 0.5) * 2.2, (hash01(seed, 179) - 0.5) * 1.6);
+      L.pos[ni * 3] = p[0];
+      L.pos[ni * 3 + 1] = p[1];
+      L.pos[ni * 3 + 2] = p[2];
+    });
+    const lp = onRing(ring, ring.phase, 5);
+    L.labels.push({
+      text: g.short,
+      sub: t(n === 1 ? 'diveOne' : 'diveCount', { n: fmt(n) }),
+      x: lp[0],
+      y: lp[1],
+      z: lp[2],
+      align: 'center',
+      weight: Math.sqrt(n / nCore),
+      kind: 'group',
+      gi: ring.gi,
+    });
+  }
+  L.labels.sort((a, b) => b.weight - a.weight);
+  L.declutter = true;
+  // Les anneaux, en traits fins (dessinés par la vue).
+  const SEG = 160;
+  const rl = new Float32Array(rings.length * SEG * 6);
+  rings.forEach((ring, k) => {
+    for (let j = 0; j < SEG; j++) {
+      const a0 = onRing(ring, (j / SEG) * TAU);
+      const a1 = onRing(ring, ((j + 1) / SEG) * TAU);
+      rl.set(a0, (k * SEG + j) * 6);
+      rl.set(a1, (k * SEG + j) * 6 + 3);
+    }
+  });
+  L.ringLines = rl;
+  // Le noyau tissé de filaments (comme la toile de liens de l'exemple), même avec peu de notes :
+  // de courts traits entre des points voisins du sphéroïde, plus serrés vers le centre.
+  const NP = 720;
+  const pts = new Float32Array(NP * 3);
+  for (let k = 0; k < NP; k++) {
+    const u = Math.pow(hash01(k, 191), 0.85);
+    const rr = Rc * u;
+    const th = TAU * hash01(k, 192);
+    pts[k * 3] = Math.cos(th) * rr;
+    pts[k * 3 + 1] = (hash01(k, 193) - 0.5) * Rc * 0.62 * Math.sqrt(1 - Math.min(0.96, u * u));
+    pts[k * 3 + 2] = Math.sin(th) * rr;
+  }
+  // Chaque nœud est relié à ses 3 plus proches voisins : une toile serrée, comme des liens.
+  const web = [];
+  const seen = new Set();
+  for (let k = 0; k < NP; k++) {
+    const best = [];
+    for (let j = 0; j < NP; j++) {
+      if (j === k) continue;
+      const d = (pts[j * 3] - pts[k * 3]) ** 2 + (pts[j * 3 + 1] - pts[k * 3 + 1]) ** 2 + (pts[j * 3 + 2] - pts[k * 3 + 2]) ** 2;
+      if (best.length < 3 || d < best[best.length - 1][0]) {
+        best.push([d, j]);
+        best.sort((x, y) => x[0] - y[0]);
+        if (best.length > 3) best.pop();
+      }
+    }
+    for (const [, j] of best) {
+      const key = k < j ? k * NP + j : j * NP + k;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      web.push(pts[k * 3], pts[k * 3 + 1], pts[k * 3 + 2], pts[j * 3], pts[j * 3 + 1], pts[j * 3 + 2]);
+    }
+  }
+  L.webLines = new Float32Array(web);
+  const rMax = rings.length ? rings[rings.length - 1].r : Rc;
+  const cdf = [];
+  let acc = 0;
+  for (const ring of rings) cdf.push((acc += 0.4 + Math.sqrt(groups[ring.gi].notes.length)));
+  for (let i = 0; i < D; i++) {
+    const o = i * 3;
+    const r = hash01(i, 181);
+    if (r < 0.5 && core) {
+      // Noyau : un disque dense, de plus en plus fin vers le bord, un cœur très lumineux.
+      const u = Math.pow(hash01(i, 182), 1.6);
+      const rr = Rc * 1.05 * u;
+      const th = TAU * hash01(i, 183);
+      L.dustPos[o] = Math.cos(th) * rr;
+      // Un sphéroïde aplati (vu par la tranche : une ellipse ; de face : un disque), pas une galette.
+      L.dustPos[o + 1] = (hash01(i, 184) - 0.5) * Rc * 0.66 * Math.sqrt(1 - Math.min(0.96, (rr / (Rc * 1.05)) ** 2));
+      L.dustPos[o + 2] = Math.sin(th) * rr;
+      L.dustRole[i] = ROLE.NUCLEUS;
+      L.dustGroup[i] = core.idx;
+    } else if (r < 0.62 && rings.length) {
+      // Poussière le long des anneaux.
+      const ring = rings[pickCdf(cdf, hash01(i, 185))];
+      const p = onRing(ring, TAU * hash01(i, 186), (hash01(i, 187) - 0.5) * 2.5, (hash01(i, 188) - 0.5) * 1.5);
+      L.dustPos[o] = p[0];
+      L.dustPos[o + 1] = p[1];
+      L.dustPos[o + 2] = p[2];
+      L.dustRole[i] = ROLE.ORBIT;
+      L.dustGroup[i] = ring.gi;
+    } else if (r < 0.78) {
+      // Halo diffus autour du noyau.
+      const q = gauss3(i, 189, 2.6);
+      const s = Rc * 0.9;
+      L.dustPos[o] = q[0] * s;
+      L.dustPos[o + 1] = q[1] * s * 0.6;
+      L.dustPos[o + 2] = q[2] * s;
+      L.dustRole[i] = ROLE.HAZE;
+    } else {
+      hazeSphere(i, L.dustPos, o);
+      L.dustRole[i] = ROLE.HAZE;
+    }
+  }
+  const ext = rMax + 14;
+  // Cadré serré : les plus grands anneaux sortent de l'écran, comme dans l'exemple.
+  L.frame = { center: [0, 0, 0], width: ext * 1.45, height: ext * 1.1, depth: ext * 0.5 };
+  L.camDir = [0, 0.32, 1];
+  L.rot = 'tumble';
+  L.linkFactor = 1.5;
+  L.sizeMul = 0.8;
+  L.drift = 0.15;
+  L.question = t('q.galaxy');
+  L.answer = core ? t('a.galaxyCore', { name: core.short, n: fmt(nCore), r: fmt(rings.length) }) : '';
+  return L;
+}

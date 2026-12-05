@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   showNav: true,
   navOpen: false, // folder navigator column
   side: '', // '' | stats | history | profile  (right column)
+  motion: 'auto', // auto (comme le système) | full (toujours animé) | reduced (réduit)
   clickOpens: false, // true = a click opens the note directly instead of showing its card
   splitFolders: '', // top-level folders whose subfolders count as separate folders, comma-separated
 };
@@ -50,6 +51,7 @@ export function migrateSettings(raw) {
   if (s.language !== 'fr') s.language = 'en';
   if (!['', 'stats', 'history', 'profile'].includes(s.side)) s.side = '';
   if (!['same', 'folder', 'date'].includes(s.recordBy)) s.recordBy = 'same';
+  if (!['auto', 'full', 'reduced'].includes(s.motion)) s.motion = 'auto';
   delete s.showNames;
   delete s.showSettings;
   delete s.split;

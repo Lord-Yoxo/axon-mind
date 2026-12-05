@@ -1402,3 +1402,310 @@
   height: 3px;
   border-radius: 2px;
 }
+
+/* ---- Forme Cerveau : région survolée, plongée dans une région, noms des étoiles ---- */
+.c3d-rtip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 5px 9px 5px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(8, 8, 10, 0.78);
+  backdrop-filter: blur(6px);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s;
+  z-index: 7;
+}
+.c3d-rtip.show {
+  opacity: 1;
+}
+.c3d-rtip .c3d-dot {
+  align-self: center;
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 6px currentColor;
+}
+.c3d-rtip-name {
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: rgba(240, 242, 246, 0.95);
+}
+.c3d-rtip-count,
+.c3d-rtip-hint {
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  font-size: 9.5px;
+  color: rgba(200, 204, 214, 0.55);
+  letter-spacing: 0.04em;
+}
+.c3d-rtip-hint::before {
+  content: '·';
+  margin-right: 7px;
+}
+.c3d-dive {
+  position: absolute;
+  top: 50px;
+  left: 50%;
+  transform: translate(-50%, -8px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 14px 5px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 999px;
+  background: rgba(10, 10, 12, 0.84);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s, transform 0.25s;
+  z-index: 8;
+}
+.c3d-dive.is-on {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+.c3d-narrow .c3d-dive {
+  top: 84px;
+}
+.c3d-root .c3d-dive-back {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: auto;
+  padding: 5px 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: rgba(225, 228, 235, 0.85);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.c3d-root .c3d-dive-back:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+.c3d-dive-sep {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.14);
+}
+.c3d-dive .c3d-dot {
+  width: 8px;
+  height: 8px;
+  box-shadow: 0 0 8px currentColor;
+}
+.c3d-dive-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #f2f3f6;
+}
+.c3d-dive-count {
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: rgba(200, 204, 214, 0.6);
+}
+/* Noms des notes pendant la plongée : à droite de l'étoile, en blanc doux. */
+.c3d-label.c3d-star {
+  padding-left: 11px;
+  font-size: 12px;
+  color: rgba(236, 238, 244, 0.92);
+  text-shadow: 0 0 6px rgba(0, 0, 0, 1), 0 0 2px rgba(0, 0, 0, 1);
+}
+/* Noms des dossiers sur le cerveau (Étiquettes : Toujours) : majuscules espacées, pastille colorée. */
+.c3d-ls-brain .c3d-label.c3d-group {
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  gap: 7px;
+}
+.c3d-ls-brain .c3d-label.c3d-group .c3d-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: 0 0 6px currentColor;
+}
+.c3d-ls-brain .c3d-label.c3d-group .c3d-label-s {
+  letter-spacing: 0.06em;
+  opacity: 0.6;
+}
+
+/* Plongée : nom d'un sous-dossier, au-dessus de son coin de la région (un clic y plonge). */
+.c3d-label.c3d-sub {
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(10, 10, 14, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+.c3d-label.c3d-sub:hover {
+  background: rgba(30, 30, 40, 0.8);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.c3d-label.c3d-sub .c3d-dot {
+  width: 5px;
+  height: 5px;
+  box-shadow: 0 0 5px currentColor;
+}
+.c3d-label.c3d-sub .c3d-label-s {
+  letter-spacing: 0.06em;
+  opacity: 0.55;
+}
+@media (prefers-reduced-motion: reduce) {
+  .c3d-label,
+  .c3d-labelset,
+  .c3d-dive,
+  .c3d-rtip {
+    transition: none !important;
+  }
+}
+
+/* Premier affichage : le cerveau se calcule en arrière-plan. */
+.c3d-loading.c3d-wait {
+  opacity: 1;
+}
+
+/* Pastille de la plongée sur un écran étroit : elle tient dans la largeur, le nom se coupe proprement. */
+.c3d-narrow .c3d-dive {
+  max-width: calc(100% - 20px);
+  gap: 8px;
+  padding-right: 12px;
+}
+.c3d-narrow .c3d-dive-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.c3d-narrow .c3d-dive-back-t {
+  max-width: 92px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Cerveau entier : noms des dossiers clairs et lisibles sur la poussière (comme « ● BUSINESS 41 »). */
+.c3d-ls-brain .c3d-label.c3d-group .c3d-label-t {
+  color: rgba(236, 238, 244, 0.94);
+}
+.c3d-ls-brain .c3d-label.c3d-group,
+.c3d-label.c3d-star,
+.c3d-label.c3d-sub {
+  text-shadow: 0 0 6px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+
+/* Nom d'un dossier sur lequel on peut cliquer pour plonger dedans. */
+.c3d-label.c3d-clickable {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.c3d-label.c3d-clickable:hover .c3d-label-t {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Galaxie et Microscope : chaque nom sur deux lignes (nom, puis « n notes »), blanc et net. */
+.c3d-ls-micro .c3d-label.c3d-group,
+.c3d-ls-galaxy .c3d-label.c3d-group {
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  text-shadow: 0 0 6px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+.c3d-ls-micro .c3d-label.c3d-group .c3d-dot,
+.c3d-ls-galaxy .c3d-label.c3d-group .c3d-dot {
+  display: none;
+}
+.c3d-ls-micro .c3d-label.c3d-group .c3d-label-t,
+.c3d-ls-galaxy .c3d-label.c3d-group .c3d-label-t {
+  color: rgba(242, 246, 252, 0.96);
+  font-weight: 600;
+}
+.c3d-ls-micro .c3d-label.c3d-group .c3d-label-s,
+.c3d-ls-galaxy .c3d-label.c3d-group .c3d-label-s {
+  font-size: 0.85em;
+  opacity: 0.55;
+}
+
+/* Bulle d'une note : le début de son texte, en petit. */
+.c3d-tip-text {
+  max-width: 260px;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(220, 224, 232, 0.62);
+  white-space: normal;
+}
+.c3d-tip-text:empty {
+  display: none;
+}
+
+/* Bouton Filmer et enregistrement en cours. */
+.c3d-root .c3d-film {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.c3d-film-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ff4d5e;
+  box-shadow: 0 0 6px rgba(255, 77, 94, 0.7);
+}
+.c3d-rec {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 20;
+  display: none;
+  padding: 6px 12px;
+  border: 1px solid rgba(255, 77, 94, 0.55);
+  border-radius: 999px;
+  background: rgba(20, 6, 8, 0.82);
+  color: #ffd6da;
+  font-size: 12px;
+  font-family: var(--font-monospace, ui-monospace, monospace);
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+.c3d-rec.is-on {
+  display: block;
+  animation: c3d-rec-blink 1.4s ease-in-out infinite;
+}
+@keyframes c3d-rec-blink {
+  50% {
+    border-color: rgba(255, 77, 94, 0.15);
+  }
+}
+/* Pendant le film : seule la zone 3D verticale reste (les noms et la pastille sont filmés). */
+.c3d-filming .c3d-nav,
+.c3d-filming .c3d-navigator,
+.c3d-filming .c3d-side,
+.c3d-filming .c3d-vpanel,
+.c3d-filming .c3d-tl,
+.c3d-filming .c3d-tr,
+.c3d-filming .c3d-folders,
+.c3d-filming .c3d-tip,
+.c3d-filming .c3d-tipline,
+.c3d-filming .c3d-rtip {
+  display: none !important;
+}
+.c3d-filming .c3d-stage {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
+}

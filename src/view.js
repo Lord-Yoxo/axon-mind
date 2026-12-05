@@ -10,6 +10,11 @@ import { t, setLang, getLang } from './i18n.js';
 import { buildNav, syncNav, syncStatus, setLive, renderNavigator, renderSide, SIDE_KEYS } from './panels.js';
 import { PALETTES, THEMES, samplePalette, dustColor, paletteCss, hexToRgb } from './palettes.js';
 import { DEFAULT_SETTINGS } from './settings.js';
+import { GLOW_FRAG, CORTEX_VERT, CORTEX_FRAG, RING_VERT, RING_FRAG, BONE_VERT, BONE_FRAG, pointsMaterial } from './shaders.js';
+import { hasCortexRegions, CORTEX } from './cortex.js';
+import { installBrainView, FLAT_DIVE } from './brain-view.js';
+import { installFilm } from './film.js';
+import { prepareCortex } from './cortex-async.js';
 import {
   el,
   fmt,
@@ -36,108 +41,6 @@ const QUALITY_PR = { fast: 1, high: 1.5, max: 2 };
 const DEG = Math.PI / 180;
 const NOTE_SIZE = 2.6;
 const DUST_SIZE = 1.6;
-
-const POINT_VERT = /* glsl */ `
-uniform float uTime;
-uniform float uSize;
-uniform float uScale;
-uniform float uBreath;
-uniform float uSearch;
-uniform float uSearchFloor;
-uniform float uAlpha;
-uniform float uDrift;
-uniform float uBody;
-uniform float uRecord;
-uniform float uSkel;
-uniform float uMaxPx;
-attribute vec3 aColor;
-attribute float aSize;
-attribute float aPhase;
-attribute float aMatch;
-attribute float aBody;
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  float ph = aPhase * 6.2831853;
-  vec3 p = position + vec3(sin(uTime * 0.7 + ph), cos(uTime * 0.6 + ph * 1.3), sin(uTime * 0.65 + ph * 0.7)) * uDrift;
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  float pulse = 1.0 + uBreath * 0.45 * sin(uTime * 1.5 + ph);
-  float hit = mix(1.0, mix(0.8, 2.2, aMatch), uSearch);
-  // aBody : 0 = normal, 1 = silhouette du corps, 2 = moelle, 3 = squelette et nerfs.
-  float isBody = step(0.5, aBody) * (1.0 - step(1.5, aBody));
-  float isRec = step(1.5, aBody) * (1.0 - step(2.5, aBody));
-  float isSkel = step(2.5, aBody);
-  float a = mix(1.0, mix(uSearchFloor, 1.3, aMatch), uSearch) * mix(1.0, uBody, isBody) * mix(1.0, uRecord, isRec) * mix(1.0, uSkel, isSkel);
-  float dist = max(-mv.z, 0.001);
-  float px = aSize * uSize * pulse * hit * uScale / dist;
-  vAlpha = a * uAlpha * smoothstep(6.0, 60.0, dist) * clamp(px / 1.5, 0.2, 1.0);
-  gl_PointSize = clamp(px, 1.0, uMaxPx);
-  vColor = aColor;
-  gl_Position = projectionMatrix * mv;
-}`;
-
-const POINT_FRAG = /* glsl */ `
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  vec2 c = gl_PointCoord - vec2(0.5);
-  float d2 = dot(c, c) * 4.0;
-  if (d2 > 1.0) discard;
-  float core = exp(-d2 * 9.0);
-  float halo = exp(-d2 * 2.6) * 0.3;
-  gl_FragColor = vec4(vColor, (core + halo) * vAlpha);
-}`;
-
-/** Lueur : un grand disque très doux autour de chaque note (donne du volume au cerveau). */
-const GLOW_FRAG = /* glsl */ `
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  vec2 c = gl_PointCoord - vec2(0.5);
-  float d2 = dot(c, c) * 4.0;
-  if (d2 > 1.0) discard;
-  gl_FragColor = vec4(vColor, exp(-d2 * 3.2) * (1.0 - d2) * vAlpha);
-}`;
-
-const RING_VERT = /* glsl */ `
-uniform float uPx;
-void main() {
-  gl_PointSize = uPx;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}`;
-const RING_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uOpacity;
-void main() {
-  float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
-  float ring = smoothstep(0.6, 0.7, d) * (1.0 - smoothstep(0.82, 0.96, d));
-  gl_FragColor = vec4(uColor, ring * uOpacity);
-}`;
-
-function pointsMaterial(searchFloor, frag = POINT_FRAG) {
-  return new THREE.ShaderMaterial({
-    vertexShader: POINT_VERT,
-    fragmentShader: frag,
-    uniforms: {
-      uMaxPx: { value: 90 },
-      uTime: { value: 0 },
-      uSize: { value: 1 },
-      uScale: { value: 800 },
-      uBreath: { value: 0.5 },
-      uSearch: { value: 0 },
-      uSearchFloor: { value: searchFloor },
-      uAlpha: { value: 1 },
-      uDrift: { value: 0.3 },
-      uBody: { value: 1 },
-      uRecord: { value: 1 },
-      uSkel: { value: 1 },
-    },
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-  });
-}
 
 const wrapAngle = (a) => a - TAU * Math.round(a / TAU);
 
@@ -243,6 +146,17 @@ export class AxonView extends ItemView {
   }
 
   // ------------------------------------------------------------------ DOM
+  /** Petits effets coupés (scintillement, respiration, dérive) : réglage « Réduit », ou le système le demande. */
+  get reduceMotion() {
+    const m = this.settings.motion;
+    return m === 'reduced' || (m !== 'full' && !!this.osReduce);
+  }
+
+  /** Réglage « Réduit » : en plus, pas de rotation ni d'intro automatiques, transitions et caméra courtes. */
+  get strongReduce() {
+    return this.settings.motion === 'reduced';
+  }
+
   buildDOM() {
     const c = this.contentEl;
     c.replaceChildren();
@@ -260,9 +174,13 @@ export class AxonView extends ItemView {
     this.tooltip = el('div', 'c3d-tip', stage);
     this.tipName = el('div', 'c3d-tip-name', this.tooltip);
     this.tipSub = el('div', 'c3d-tip-sub', this.tooltip);
+    this.tipText = el('div', 'c3d-tip-text', this.tooltip);
     this.introText = el('div', 'c3d-intro-text', stage);
     this.loading = el('div', 'c3d-loading', stage);
     this.emptyMsg = el('div', 'c3d-empty', stage);
+    // Pendant l'enregistrement : un bouton « REC » pour arrêter (il n'apparaît pas dans la vidéo).
+    this.recBadge = el('button', 'c3d-rec', stage, t('recStop'));
+    this.recBadge.onclick = () => this.stopFilm(true);
 
     // En haut à gauche : bouton LARP (bien visible), recherche, statistiques.
     const tl = el('div', 'c3d-tl c3d-ui', stage);
@@ -274,6 +192,11 @@ export class AxonView extends ItemView {
     el('span', 'c3d-arp-dot', this.btnArp);
     el('span', 'c3d-arp-txt', this.btnArp, 'LARP');
     this.btnArp.onclick = () => this.toggleArp();
+    // Filmer : une vidéo verticale de 16 s (pour TikTok, Reels, Shorts), rangée dans le coffre.
+    this.btnFilm = el('button', 'c3d-chip c3d-film', tl);
+    el('span', 'c3d-film-dot', this.btnFilm);
+    this.btnFilmTxt = el('span', null, this.btnFilm, t('film'));
+    this.btnFilm.onclick = () => this.toggleFilm();
     const sb = el('label', 'c3d-search', tl);
     el('span', 'c3d-search-ico', sb).innerHTML = ICON_SEARCH;
     const input = (this.searchInput = el('input', null, sb));
@@ -310,6 +233,23 @@ export class AxonView extends ItemView {
     // En bas : légende par dossier.
     this.folderBar = el('div', 'c3d-folders c3d-ui', stage);
 
+    // Forme Cerveau : nom de la région survolée, et pastille de la plongée dans une région.
+    this.regionTip = el('div', 'c3d-rtip', stage);
+    this.regionTipDot = el('span', 'c3d-dot', this.regionTip);
+    this.regionTipName = el('span', 'c3d-rtip-name', this.regionTip);
+    this.regionTipCount = el('span', 'c3d-rtip-count', this.regionTip);
+    this.regionTipHint = el('span', 'c3d-rtip-hint', this.regionTip);
+    this.divePill = el('div', 'c3d-dive c3d-ui', stage);
+    const back = el('button', 'c3d-dive-back', this.divePill);
+    back.innerHTML = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13 8H3M7 4 3 8l4 4"/></svg>';
+    this.diveBackTxt = el('span', 'c3d-dive-back-t', back);
+    back.onclick = () => this.diveUp();
+    this.diveBackBtn = back;
+    el('span', 'c3d-dive-sep', this.divePill);
+    this.diveDot = el('span', 'c3d-dot', this.divePill);
+    this.diveName = el('span', 'c3d-dive-name', this.divePill);
+    this.diveCount = el('span', 'c3d-dive-count', this.divePill);
+
     buildNav(this);
     this.localizeStatic();
     this.buildPanel();
@@ -329,7 +269,8 @@ export class AxonView extends ItemView {
     this.panel.classList.toggle('is-open', !!s.showPanel);
     this.btnPanel.classList.toggle('is-active', !!s.showPanel);
     this.root.classList.toggle('c3d-panel-open', !!s.showPanel);
-    this.root.classList.toggle('c3d-nav-on', s.showNav !== false);
+    // Téléphone (vue étroite) : le menu de gauche reste replié tant qu'on ne l'ouvre pas soi-même.
+    this.root.classList.toggle('c3d-nav-on', s.showNav !== false && (!this.tiny || !!this.navTouched));
     this.root.classList.toggle('c3d-navigator-on', !!s.navOpen);
     this.root.classList.toggle('c3d-side-open', !!this.sideKey());
     this.labelLayer.style.display = s.labels === 'off' ? 'none' : '';
@@ -361,6 +302,7 @@ export class AxonView extends ItemView {
 
   toggleNav(on) {
     this.settings.showNav = !!on;
+    this.navTouched = !!on;
     this.save();
     this.syncPanels();
   }
@@ -394,6 +336,8 @@ export class AxonView extends ItemView {
 
   // --------------------------------------------------------- ce qui est allumé
   setHighlight(hl) {
+    // Autre chose s'allume pendant une plongée : on remonte au cerveau entier.
+    if (this.dive && hl !== this.dive.hl) this.exitDive({ keepHl: true });
     this.hl = hl;
     this.onSearch();
     syncStatus(this);
@@ -435,6 +379,12 @@ export class AxonView extends ItemView {
   }
 
   highlightCategory(mode, ci) {
+    // Forme Cerveau : choisir un dossier, c'est plonger dans sa région.
+    if (mode === 'folder' && ((this.view === 'brain' && this.cortexL && this.cortexMorph > 0.5) || FLAT_DIVE.has(this.view))) {
+      if (this.dive && this.dive.gi === ci) this.exitDive();
+      else this.diveInto(ci);
+      return;
+    }
     const cats = mode === 'folder' ? null : this.cats;
     if (mode === 'folder') {
       const g = this.model.groups[ci];
@@ -472,7 +422,7 @@ export class AxonView extends ItemView {
     this.sel = -1;
     this.selPath = null;
     this.spinHold = false;
-    if (this.hl && this.hl.kind === 'note') this.hl = null;
+    if (this.hl && this.hl.kind === 'note') this.hl = this.dive ? this.dive.hl : null;
     this.onSearch();
     if (!render) return;
     this.syncPanels();
@@ -707,6 +657,9 @@ export class AxonView extends ItemView {
     this.btnPanel.title = t('panelToggle');
     this.btnArp.title = this.arp ? t('larpStop') : t('larpTitle');
     this.btnMenu.title = t('navShow');
+    this.btnFilmTxt.textContent = t('film');
+    this.btnFilm.title = t('filmTitle');
+    this.recBadge.textContent = t('recStop');
   }
 
   /** Changement de langue : on retraduit tout sans faire bouger les points. */
@@ -783,6 +736,14 @@ export class AxonView extends ItemView {
     }
     const r = this.renderer;
     this.win = this.root.ownerDocument.defaultView || window;
+    // « Réduire les animations » (réglage du plugin, et celui du système en mode « Comme le système »).
+    const mq = this.win.matchMedia ? this.win.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    this.osReduce = !!(mq && mq.matches);
+    if (mq && mq.addEventListener) {
+      const onMq = (e) => (this.osReduce = e.matches);
+      mq.addEventListener('change', onMq);
+      this.register(() => mq.removeEventListener('change', onMq));
+    }
     this.pixelRatio = Math.min(this.win.devicePixelRatio || 1, QUALITY_PR[this.settings.quality] || 2);
     r.setPixelRatio(this.pixelRatio);
     r.outputColorSpace = THREE.LinearSRGBColorSpace;
@@ -810,6 +771,40 @@ export class AxonView extends ItemView {
     this.dustMat = pointsMaterial(0.3);
     this.glowMat = pointsMaterial(0.02, GLOW_FRAG);
     this.glowMat.uniforms.uMaxPx.value = 260;
+    this.cortexMat = new THREE.ShaderMaterial({
+      vertexShader: CORTEX_VERT,
+      fragmentShader: CORTEX_FRAG,
+      uniforms: {
+        uTime: { value: 0 },
+        uSize: { value: 0.2 },
+        uScale: { value: 800 },
+        uAlpha: { value: 0 },
+        uDrift: { value: 0 },
+        uMaxPx: { value: 24 },
+        uMorph: { value: 0 },
+        uSearch: { value: 0 },
+        uSearchFloor: { value: 0.3 },
+        uFocus: { value: -9 },
+        uFocusAmt: { value: 0 },
+        uHover: { value: -9 },
+        uHoverAmt: { value: 0 },
+        uBack: { value: 0.1 },
+        uCenterDist: { value: 0 },
+        uBehind: { value: 0.16 },
+        uFocusIn: { value: 0.3 },
+      },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.cortexMorph = 0;
+    this.cortexCenter = [0, CORTEX.Y, CORTEX.Z];
+    this.focusAmt = 0;
+    this.hoverAmt = 0;
+    this.hoverRegion = -1;
+    this.kbRegion = -1;
+    this.hoverSub = -1;
     // Enveloppe du corps en fil de fer (forme Cerveau) : de fins traits, très discrets.
     this.shellMat = new THREE.LineBasicMaterial({
       color: 0xffffff,
@@ -895,6 +890,7 @@ export class AxonView extends ItemView {
     cv.addEventListener('pointerleave', () => {
       this.mouse = null;
       this.setHover(-1);
+      this.setHoverRegion(-1);
     });
     cv.addEventListener('pointerdown', (e) => {
       this.down = { x: e.clientX, y: e.clientY, t: performance.now() };
@@ -904,12 +900,26 @@ export class AxonView extends ItemView {
       this.down = null;
       if (!d || this.intro || e.button !== 0) return;
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 6 || performance.now() - d.t >= 600) return;
+      // Ce qui est sous le doigt ou la souris, calculé tout de suite (écran tactile : pas de survol avant).
+      const b = cv.getBoundingClientRect();
+      this.mouse = { x: e.clientX - b.left, y: e.clientY - b.top };
+      this.mouseDirty = false;
+      this.pick();
       if (this.hover >= 0) {
         // Clic : la fiche de la note (ou la note directement si demandé, ou avec Ctrl / Cmd).
         if (this.settings.clickOpens || Keymap.isModEvent(e)) this.openNote(this.hover, e);
         else this.selectNote(this.hover);
       } else if (this.sel >= 0) {
         this.clearSelection(true);
+      } else if (this.hoverRegion >= 0 && (!this.dive || this.dive.gi !== this.hoverRegion)) {
+        // Clic sur le cortex : on plonge dans la région (le dossier), ou on passe directement à une autre.
+        this.diveInto(this.hoverRegion);
+      } else if (this.dive && this.hoverRegion === this.dive.gi && this.hoverSub >= 0 && this.hoverSub !== this.dive.si) {
+        // Dans un dossier : clic sur le coin d'un sous-dossier, on y plonge.
+        this.diveInto(this.dive.gi, this.hoverSub);
+      } else if (this.dive) {
+        // Clic dans le vide : on remonte d'un niveau.
+        this.diveUp();
       }
     });
     cv.addEventListener('dblclick', (e) => {
@@ -936,8 +946,14 @@ export class AxonView extends ItemView {
     const scale = (h * this.pixelRatio * 0.5) / Math.tan((this.camera.fov * DEG) / 2);
     this.noteMat.uniforms.uScale.value = scale;
     this.dustMat.uniforms.uScale.value = scale;
+    if (this.cortexMat) this.cortexMat.uniforms.uScale.value = scale;
     this.ringMat.uniforms.uPx.value = 26 * this.pixelRatio;
     this.root.classList.toggle('c3d-narrow', w < 760);
+    const tiny = (this.root.clientWidth || w) < 600;
+    if (tiny !== !!this.tiny) {
+      this.tiny = tiny;
+      this.syncPanels();
+    }
     if (!this.model) return;
     if (!this.userCam && !this.camTween) this.snapCamera(this.layout(this.view));
     if (!this.relayoutSoon) this.relayoutSoon = debounce(() => this.relayoutFlat(), 350);
@@ -970,6 +986,7 @@ export class AxonView extends ItemView {
     this.registerEvent(
       this.app.metadataCache.on('changed', (file) => {
         this.plugin.wordCache.delete(file.path);
+        this.pulseNote(file.path);
         refresh();
       })
     );
@@ -977,31 +994,59 @@ export class AxonView extends ItemView {
     this.registerEvent(this.app.vault.on('delete', refresh));
     this.registerEvent(this.app.vault.on('rename', refresh));
 
-    this.refreshData(false);
-    if ((this.settings.intro || this.wantIntro) && this.model.notes.length) this.playIntro();
+    this.refreshData(false, () => {
+      if (((this.settings.intro && !this.strongReduce) || this.wantIntro) && this.model.notes.length) this.playIntro();
+    });
   }
 
   /** Relit le coffre et fait voler les points vers la nouvelle forme si besoin. */
-  refreshData(animate) {
+  refreshData(animate, then = null) {
     if (this.destroyed) return;
     if (this.intro && animate) {
       this.pendingRefresh = true;
       return;
     }
-    const old = this.model;
     if (animate) {
       setLive(this, true);
       if (this._liveT) this.win.clearTimeout(this._liveT);
       this._liveT = this.win.setTimeout(() => setLive(this, false), 1200);
     }
     const model = buildModel(this.app, this.settings, this.plugin.wordCache);
+    const tok = (this._prepTok = (this._prepTok || 0) + 1);
+    // Forme Cerveau : sa forme et ses régions se calculent dans un fil séparé (Obsidian ne gèle pas) ;
+    // on garde l'ancien affichage en attendant (au tout premier affichage : « Chargement… »).
+    if (this.view === 'brain' && model.notes.length && !hasCortexRegions(model)) {
+      if (!this.model && this.loading) {
+        this.loading.textContent = t('brainLoading');
+        this.loading.classList.add('c3d-wait');
+      }
+      prepareCortex(model).then(() => {
+        if (this.destroyed || tok !== this._prepTok) return;
+        if (this.loading) this.loading.classList.remove('c3d-wait');
+        this.applyModel(model, animate);
+        if (then) then();
+      });
+      return;
+    }
+    this.applyModel(model, animate);
+    if (then) then();
+    // Les autres formes : le cerveau se prépare quand même en arrière-plan (passage instantané ensuite).
+    if (model.notes.length) prepareCortex(model);
+  }
+
+  /** Installe le modèle relu : tableaux, couleurs, forme affichée, panneaux. */
+  applyModel(model, animate) {
+    const old = this.model;
     const N = model.notes.length;
     const structural = !old || old.structSig !== model.structSig;
     this.model = model;
     this.tree = null;
     this.timeline = null;
-    if (structural) this.layouts = {};
-    else {
+    if (structural) {
+      if (this.dive) this.exitDive({ keepHl: true, fly: false });
+      this.layouts = {};
+      this.cortexL = null; // les régions seront recalculées avec la forme Cerveau
+    } else {
       for (const k of ['curve', 'wheel', 'life']) delete this.layouts[k]; // dépendent des dates
     }
     // Si la structure est la même (mêmes notes, même ordre), on garde les tableaux.
@@ -1021,6 +1066,7 @@ export class AxonView extends ItemView {
       } else this.selPath = null;
     }
     this.root.classList.toggle('c3d-is-empty', N === 0);
+    this.updateFresh();
     this.computeNoteColors();
     this.onSearch();
     const L = this.layout(this.view);
@@ -1042,6 +1088,7 @@ export class AxonView extends ItemView {
       this.setLabels(L, 600);
     } else {
       this.computeDustColors(L);
+      this.computeCortexColors();
       this.startColorTween(600);
     }
     this.updateLinkColors();
@@ -1100,6 +1147,10 @@ export class AxonView extends ItemView {
     g.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
     g.setAttribute('aMatch', new THREE.BufferAttribute(this.match, 1).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aBody', new THREE.BufferAttribute(new Float32Array(N), 1));
+    // Normale de chaque note sur le cortex (forme Cerveau), remplie par buildCortex.
+    g.setAttribute('aNrm', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+    // Fraîcheur de chaque note (modifiée depuis moins de 24 h), remplie par updateFresh.
+    g.setAttribute('aFresh', new THREE.BufferAttribute(new Float32Array(N), 1));
     // La lueur partage la géométrie des notes (mêmes positions, mêmes couleurs), dessinée en dessous.
     this.glowPoints = new THREE.Points(g, this.glowMat);
     this.glowPoints.frustumCulled = false;
@@ -1122,6 +1173,43 @@ export class AxonView extends ItemView {
       this.group.remove(this.skelLines);
       this.skelLines.geometry.dispose();
       this.skelLines = null;
+    }
+    if (this.boneDust) {
+      this.group.remove(this.boneDust);
+      this.boneDust.geometry.dispose();
+      this.boneDust = null;
+    }
+    // Squelette en poussière d'étoiles (os et vertèbres en grains ivoire).
+    if (L && L.boneDust && L.boneDust.pos.length) {
+      if (!this.boneMat) {
+        this.boneMat = new THREE.ShaderMaterial({
+          vertexShader: BONE_VERT,
+          fragmentShader: BONE_FRAG,
+          uniforms: {
+            uSize: { value: 0.32 },
+            uScale: { value: this.noteMat.uniforms.uScale.value },
+            uAlpha: { value: 0 },
+            uMaxPx: { value: 16 },
+            uColor: { value: new THREE.Vector3(0.93, 0.9, 0.84) },
+          },
+          transparent: true,
+          depthTest: false,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        });
+      }
+      const n = L.boneDust.pos.length / 3;
+      const shade = new Float32Array(n);
+      for (let k = 0; k < n; k++) shade[k] = 0.55 + 0.45 * hash01(k, 971);
+      const bg = new THREE.BufferGeometry();
+      bg.setAttribute('position', new THREE.BufferAttribute(L.boneDust.pos, 3));
+      bg.setAttribute('aNormal', new THREE.BufferAttribute(L.boneDust.nrm, 3));
+      bg.setAttribute('aShade', new THREE.BufferAttribute(shade, 1));
+      this.boneDust = new THREE.Points(bg, this.boneMat);
+      this.boneDust.frustumCulled = false;
+      this.boneDust.renderOrder = -2;
+      this.boneDust.visible = false;
+      this.group.add(this.boneDust);
     }
     if (!L || !L.shellLines || !this.shellMat) return;
     const g = new THREE.BufferGeometry();
@@ -1168,11 +1256,14 @@ export class AxonView extends ItemView {
     for (let k = 0; k < this.skelKind.length; k++) {
       let c;
       if (this.skelKind[k] === 0) {
+        // Os : blanc ivoire, à peine teinté (un squelette net et lisible).
         const base = mono || dc;
-        c = [base[0] * 0.5 + 0.5, base[1] * 0.5 + 0.5, base[2] * 0.5 + 0.5];
+        c = [base[0] * 0.22 + 0.74, base[1] * 0.22 + 0.71, base[2] * 0.22 + 0.66];
       } else {
+        // Nerfs : une seule teinte douce (le dégradé arc-en-ciel brouillait la cage thoracique).
         const along = clamp((b.top - this.skelY[k]) / (b.top - b.bottom), 0, 1);
-        c = mono || samplePalette(pal, 0.08 + 0.8 * along);
+        const n = mono || samplePalette(pal, 0.5 + 0.25 * along);
+        c = [n[0] * 0.6, n[1] * 0.6, n[2] * 0.6];
       }
       col.array[k * 3] = c[0];
       col.array[k * 3 + 1] = c[1];
@@ -1288,15 +1379,18 @@ export class AxonView extends ItemView {
     const lc = this.linkCol;
     const c = this.noteColTo;
     const notes = this.model.notes;
+    // Galaxie : des liens bleu glacé (une toile fine, comme l'exemple), plus visibles aussi dans un dossier.
+    const gal = this.view === 'galaxy';
+    const ice = [0.72, 0.88, 1.0];
     for (let k = 0, o = 0; k < p.length; k += 2, o += 8) {
       const a = p[k] * 3;
       const b = p[k + 1] * 3;
       // Liens internes à un dossier discrets, liens entre dossiers plus visibles.
-      let alpha = notes[p[k]].gi === notes[p[k + 1]].gi ? 0.3 : 1;
+      let alpha = notes[p[k]].gi === notes[p[k + 1]].gi ? (gal ? 0.75 : 0.3) : 1;
       if (this.hidden[p[k]] || this.hidden[p[k + 1]]) alpha = 0;
       for (let j = 0; j < 3; j++) {
-        lc[o + j] = c[a + j];
-        lc[o + 4 + j] = c[b + j];
+        lc[o + j] = gal ? c[a + j] * 0.15 + ice[j] * 0.85 : c[a + j];
+        lc[o + 4 + j] = gal ? c[b + j] * 0.15 + ice[j] * 0.85 : c[b + j];
       }
       lc[o + 3] = alpha;
       lc[o + 7] = alpha;
@@ -1323,7 +1417,11 @@ export class AxonView extends ItemView {
       const aspect = this.width && this.height ? this.width / this.height : 1.6;
       this.layouts[key] = computeLayout(key, this.model, MAX_DUST, aspect, { wheelStyle: this.settings.wheelStyle });
       this.layouts[key].aspect = aspect;
-      if (key === 'brain') this.buildShell(this.layouts[key]);
+      if (key === 'brain') {
+        this.buildShell(this.layouts[key]);
+        this.buildCortex(this.layouts[key]);
+      }
+      if (key === 'galaxy') this.buildRings(this.layouts[key]);
     }
     return this.layouts[key];
   }
@@ -1358,10 +1456,12 @@ export class AxonView extends ItemView {
     if (!own || !m) this.dustMatch.fill(0);
     else for (let i = 0; i < MAX_DUST; i++) this.dustMatch[i] = own[i] >= 0 ? m[own[i]] || 0 : 0;
     this.dustPoints.geometry.attributes.aMatch.needsUpdate = true;
+    this.updateCortexMatch();
   }
 
   updateDustRange() {
-    if (this.dustPoints) this.dustPoints.geometry.setDrawRange(0, Math.round(MAX_DUST * clamp(this.settings.dust, 0, 1)));
+    if (this.dustPoints) this.dustPoints.geometry.setDrawRange(0, Math.round(MAX_DUST * clamp(this.settings.dust, 0, 1) * Math.max(0.5, this.autoQ || 1)));
+    this.updateCortexRange();
   }
 
   markDirty() {
@@ -1549,12 +1649,14 @@ export class AxonView extends ItemView {
           } else c = raw ? [raw[ow * 3], raw[ow * 3 + 1], raw[ow * 3 + 2]] : dc;
           const vert = Math.pow(Math.max(0, Math.cos((y / 7.2) * TAU)), 6);
           k = 0.4 + 0.3 * h + 0.4 * vert;
+          // Le haut de la moelle naît en fondu dans le bulbe (pas de gros points qui commencent d'un coup).
+          k *= 0.18 + 0.82 * smoothstep(0.004, 0.06, 1 - L.dustT[i]);
           break;
         }
         case ROLE.BONE:
           // Os : blanc teinté (de la couleur unique, ou du gris-bleu de la poussière).
-          c = mono ? [mono[0] * 0.6 + 0.4, mono[1] * 0.6 + 0.4, mono[2] * 0.6 + 0.4] : [dc[0] * 0.55 + 0.45, dc[1] * 0.55 + 0.45, dc[2] * 0.55 + 0.45];
-          k = 0.34 + 0.3 * h;
+          c = mono ? [mono[0] * 0.4 + 0.6, mono[1] * 0.4 + 0.6, mono[2] * 0.4 + 0.6] : [dc[0] * 0.22 + 0.74, dc[1] * 0.22 + 0.71, dc[2] * 0.22 + 0.66];
+          k = 0.42 + 0.3 * h;
           break;
         case ROLE.NERVE:
           // Nerfs : la teinte de la scène, ou le dégradé de la palette du cou vers le bas du corps.
@@ -1564,14 +1666,15 @@ export class AxonView extends ItemView {
         case ROLE.FILAMENT: {
           c = [dc[0] * 0.3 + G[0] * 0.7, dc[1] * 0.3 + G[1] * 0.7, dc[2] * 0.3 + G[2] * 0.7];
           // Plus discrets là où ils se rejoignent (sinon un point blanc au centre du cerveau).
-          const near = L.body ? clamp((y - L.body.top * -0.45) / 30, 0.35, 1) : 1;
-          k = (0.38 + 0.3 * h) * near;
+          const near = L.body ? clamp((y - (L.body.join != null ? L.body.join : L.body.top * -0.45)) / (L.body.join != null ? 16 : 30), 0.35, 1) : 1;
+          k = (0.38 + 0.3 * h) * near * (L.cortex ? 0.4 : 1);
           break;
         }
         case ROLE.SPINE: {
-          c = samplePalette(pal, along);
-          const vert = Math.cos(((y - (body ? -14 : 0)) / 6.5) * TAU) > 0.55;
-          k = (vert ? 0.85 : 0.55) + 0.25 * h;
+          // Vertèbres : os ivoire, comme le reste du squelette.
+          const sp = samplePalette(pal, along);
+          c = [sp[0] * 0.25 + 0.72, sp[1] * 0.25 + 0.69, sp[2] * 0.25 + 0.64];
+          k = 0.5 + 0.3 * h;
           break;
         }
         case ROLE.RIB:
@@ -1597,6 +1700,11 @@ export class AxonView extends ItemView {
         case ROLE.NUCLEUS:
           c = G;
           k = 0.75 + 0.45 * h;
+          break;
+        case ROLE.NUCLEAR:
+          // Noyau d'une cellule : bleuté, comme un noyau coloré sous le microscope.
+          c = [G[0] * 0.3 + 0.42, G[1] * 0.3 + 0.55, G[2] * 0.3 + 0.78];
+          k = 0.38 + 0.3 * h;
           break;
         case ROLE.ORBIT:
           // Brume colorée autour de chaque amas (molécule).
@@ -1671,6 +1779,7 @@ export class AxonView extends ItemView {
     if (!this.model) return;
     this.computeNoteColors();
     this.computeDustColors(this.layout(this.view));
+    this.computeCortexColors();
     this.startColorTween(700);
     this.updateLinkColors();
     this.colorClouds();
@@ -1685,6 +1794,7 @@ export class AxonView extends ItemView {
   startColorTween(dur) {
     this.noteColFrom.set(this.noteCol);
     this.dustColFrom.set(this.dustCol);
+    if (this.cortexColFrom) this.cortexColFrom.set(this.cortexCol);
     this.colTween = { start: performance.now(), dur };
   }
 
@@ -1697,6 +1807,13 @@ export class AxonView extends ItemView {
     };
     lerpArr(this.noteCol, this.noteColFrom, this.noteColTo);
     lerpArr(this.dustCol, this.dustColFrom, this.dustColTo);
+    if (this.cortexPoints && this.cortexPoints.visible) {
+      lerpArr(this.cortexCol, this.cortexColFrom, this.cortexColTo);
+      this.cortexPoints.geometry.attributes.aColor.needsUpdate = true;
+    } else if (this.cortexPoints && e >= 1) {
+      this.cortexCol.set(this.cortexColTo);
+      this.cortexPoints.geometry.attributes.aColor.needsUpdate = true;
+    }
     this.notePoints.geometry.attributes.aColor.needsUpdate = true;
     this.dustPoints.geometry.attributes.aColor.needsUpdate = true;
     if (e >= 1) this.colTween = null;
@@ -1704,6 +1821,7 @@ export class AxonView extends ItemView {
 
   // ------------------------------------------------------------ transitions
   startTransition(L, { dur = 2300, ease = easeInOutCubic, stagger = 0.32, arc = 0.22 } = {}) {
+    if (this.strongReduce) dur = Math.min(dur, 450);
     const N = this.model.notes.length;
     const salt = ++this.transitionCount;
     this.from.set(this.cur);
@@ -1743,6 +1861,7 @@ export class AxonView extends ItemView {
     };
     this.setDustBody(L);
     this.computeDustColors(L);
+    this.computeCortexColors();
     this.startColorTween(dur * 0.8);
   }
 
@@ -1779,7 +1898,10 @@ export class AxonView extends ItemView {
     if (!opts.arp) this.stopArp(); // un choix à la main arrête le défilement
     if (this.intro) this.skipIntro();
     const changed = key !== this.view;
+    if (changed && this.dive) this.exitDive({ fly: false });
+    const galSwitch = changed && (key === 'galaxy' || this.view === 'galaxy');
     this.view = key;
+    if (galSwitch) this.updateLinkColors(); // liens bleu glacé dans la Galaxie
     this.settings.view = key;
     this.save();
     this.syncPanels();
@@ -1834,6 +1956,7 @@ export class AxonView extends ItemView {
   /** Remet la caméra en place pour la forme affichée. */
   resetView() {
     if (!this.model) return;
+    if (this.dive) return this.exitDive();
     this.userCam = false;
     this.spinHold = false;
     this.flyCamera(this.layout(this.view), 900);
@@ -1841,9 +1964,11 @@ export class AxonView extends ItemView {
 
   applyQuality() {
     if (!this.renderer) return;
+    this.autoQ = 1; // nouveau réglage choisi : la qualité automatique repart de zéro
     this.pixelRatio = Math.min(this.win.devicePixelRatio || 1, QUALITY_PR[this.settings.quality] || 2);
     this.renderer.setPixelRatio(this.pixelRatio);
     this.onResize();
+    this.updateCortexRange();
   }
 
   // ------------------------------------------------------------- Signaux
@@ -1967,7 +2092,15 @@ export class AxonView extends ItemView {
   }
 
   updateClouds(dt) {
-    const want = this.settings.clouds ? 1 : 0;
+    // Galaxie : une nébuleuse violette et bleu-vert en fond, même si les nuages sont éteints.
+    const gal = this.view === 'galaxy';
+    if (gal !== !!this._cloudGal && this.cloudGroup) {
+      this._cloudGal = gal;
+      if (gal) this.cloudGroup.children.forEach((sp, i) => sp.material.color.setRGB(...(i % 2 ? [0.12, 0.34, 0.46] : [0.4, 0.16, 0.6])));
+      else this.colorClouds();
+      this._cloudColored = true; // ne pas repeindre aux couleurs du thème juste après
+    }
+    const want = this.settings.clouds || gal ? 1 : 0;
     this.cloudAlpha += (want - this.cloudAlpha) * Math.min(1, dt * 2);
     this.cloudGroup.visible = this.cloudAlpha > 0.005;
     if (!this.cloudGroup.visible) return;
@@ -1976,7 +2109,7 @@ export class AxonView extends ItemView {
       this._cloudColored = true;
     }
     this.cloudGroup.rotation.y += dt * 0.01;
-    for (const sp of this.cloudGroup.children) sp.material.opacity = 0.075 * this.cloudAlpha * this.settings.brightness;
+    for (const sp of this.cloudGroup.children) sp.material.opacity = (gal ? 0.34 : 0.075) * this.cloudAlpha * this.settings.brightness;
   }
 
   // --------------------------------------------------------------- LARP
@@ -2074,6 +2207,7 @@ export class AxonView extends ItemView {
   }
 
   flyCamera(L, dur) {
+    if (this.strongReduce) dur = Math.min(dur, 250);
     const c = this.cameraFor(L);
     this.camTween = {
       start: performance.now(),
@@ -2102,21 +2236,34 @@ export class AxonView extends ItemView {
     const def = VIEWS.find((v) => v.key === this.view);
     const lay = this.layouts[this.view];
     const rotMode = (lay && lay.rot) || def.rot;
-    const speed = this.settings.turning && !this.spinHold ? this.settings.rotationSpeed : 0;
+    // Pendant un film, la forme tourne toujours (doucement), quel que soit le réglage.
+    const rs = this.film ? Math.max(0.5, this.settings.rotationSpeed) : this.settings.rotationSpeed;
+    const speed = (this.settings.turning || this.film) && !this.spinHold && !this.strongReduce ? rs : 0;
     const r = this.group.rotation;
     const k = Math.min(1, dt * 3);
     if (this.intro && this.intro.phase === 'seed') return;
-    if (rotMode === 'spinY') {
+    if (rotMode === 'tumble') {
+      // Galaxie : elle tourne et se penche lentement (on la voit tantôt par la tranche, tantôt de face).
       this.spinY += dt * speed * 0.3;
       r.y += (this.spinY - r.y) * k;
+      r.x += (Math.sin(t * 0.13) * 0.6 * Math.min(1, speed * 3) - r.x) * Math.min(1, dt * 1.5);
+      r.z += (0 - r.z) * k;
+    } else if (rotMode === 'spinY') {
+      this.spinY += dt * speed * 0.3;
+      r.y += (this.spinY - r.y) * k;
+      r.x += (0 - r.x) * k;
       r.z += (0 - r.z) * k;
     } else if (rotMode === 'spinZ') {
       this.spinZ -= dt * speed * 0.1;
       r.z += (this.spinZ - r.z) * k;
       r.y += (0 - r.y) * k;
+      r.x += (0 - r.x) * k;
     } else {
-      const ty = Math.sin(t * 0.22) * 0.08 * Math.min(1, speed * 2);
+      // « swayWide » (Molécule) : un balancement plus ample et plus lent.
+      const wide = rotMode === 'swayWide';
+      const ty = Math.sin(t * (wide ? 0.16 : 0.22)) * (wide ? 0.38 : 0.08) * Math.min(1, speed * 2);
       r.y += (ty - r.y) * Math.min(1, dt * 2);
+      r.x += (0 - r.x) * k;
       r.z += (0 - r.z) * k;
     }
   }
@@ -2134,22 +2281,35 @@ export class AxonView extends ItemView {
       showAt: this.intro ? Infinity : performance.now() + delayMs,
       flat: L.frame.depth === 0,
       radius: Math.max(L.frame.width, L.frame.height) / 2,
+      declutter: !!L.declutter,
     };
-    const big = L.key === 'brain' || L.key === 'molecule';
+    const big = L.key === 'brain' || L.key === 'molecule' || L.key === 'galaxy';
     for (const lb of L.labels) {
       const d = el('div', `c3d-label c3d-${lb.kind}${lb.autoHide ? ' c3d-autohide' : ''}`, set.el);
       let dot = null;
       if (lb.gi != null && lb.kind !== 'box') dot = el('span', 'c3d-dot', d);
-      if (big && lb.kind === 'group') d.style.fontSize = `${(10 + 4 * lb.weight).toFixed(1)}px`;
+      if (big && lb.kind === 'group') d.style.fontSize = `${((L.key === 'galaxy' ? 12 : 10) + 4 * lb.weight).toFixed(1)}px`;
       el('span', 'c3d-label-t', d, lb.text);
       if (lb.sub) el('span', 'c3d-label-s', d, lb.sub);
+      // Nom d'un dossier (formes où l'on peut plonger) : un clic plonge dedans.
+      if (lb.gi != null && (lb.kind === 'box' || lb.kind === 'group') && (L.key === 'brain' || FLAT_DIVE.has(L.key))) {
+        d.classList.add('c3d-clickable');
+        d.title = t('diveHint');
+        d.onclick = () => this.diveInto(lb.gi);
+      }
+      // Nom d'un sous-dossier pendant la plongée : un clic y plonge.
+      if (lb.kind === 'sub') {
+        d.setAttribute('role', 'button');
+        d.title = t('diveHint');
+        d.onclick = () => this.diveInto(lb.gi, lb.si);
+      }
       set.items.push({
         lb,
         d,
         dot,
         v: new THREE.Vector3(lb.x, lb.y, lb.z),
         n: lb.n ? new THREE.Vector3(lb.n[0], lb.n[1], lb.n[2]).normalize() : null,
-        base: big && lb.kind === 'group' ? 0.5 + 0.5 * lb.weight : 1,
+        base: lb.kind === 'star' ? 0.22 + 0.78 * (lb.weight || 0) : lb.kind === 'sub' ? 0.8 : big && lb.kind === 'group' ? 0.62 + 0.38 * lb.weight : 1,
       });
     }
     this.labelSet = set;
@@ -2195,6 +2355,8 @@ export class AxonView extends ItemView {
     ctr.set(0, 0, 0).applyMatrix4(mw).project(cam);
     const cx = (ctr.x * 0.5 + 0.5) * W;
     const cy = (-ctr.y * 0.5 + 0.5) * H;
+    // Plongée : les noms ne se chevauchent pas (les notes les plus liées passent en premier).
+    const placed = set.declutter ? [] : null;
     for (const it of set.items) {
       if (it.lb.autoHide && !showAuto) {
         if (it.shown !== false) {
@@ -2208,12 +2370,22 @@ export class AxonView extends ItemView {
       if (it.n) {
         nrm.copy(it.n).transformDirection(mw);
         dir.copy(camPos).sub(tmp).normalize();
-        alpha *= smoothstep(-0.12, 0.42, nrm.dot(dir));
+        // Noms des dossiers sur le cerveau entier : ils restent lisibles jusque sur les bords.
+        alpha *= it.lb.kind === 'group' ? smoothstep(-0.35, 0.25, nrm.dot(dir)) : smoothstep(-0.12, 0.42, nrm.dot(dir));
       } else if (!set.flat) {
         const d = camPos.distanceTo(tmp);
         alpha *= 0.35 + 0.65 * clamp((camDist + set.radius - d) / (2 * set.radius), 0, 1);
       }
       tmp.project(cam);
+      if (placed && tmp.z <= 1 && alpha >= 0.03) {
+        if (!it.w) it.w = it.d.offsetWidth || 8 * it.lb.text.length + 12;
+        const cen = it.lb.align === 'center' || it.lb.align === 'above' || it.lb.align === 'below';
+        const x0 = (tmp.x * 0.5 + 0.5) * W - (cen ? it.w / 2 : 0);
+        const y0 = (-tmp.y * 0.5 + 0.5) * H - (it.lb.align === 'above' ? 20 : it.lb.align === 'below' ? 0 : 9);
+        const hit = placed.some((r) => x0 < r[2] && x0 + it.w > r[0] && y0 < r[3] && y0 + 18 > r[1]);
+        if (hit) alpha = 0;
+        else placed.push([x0, y0, x0 + it.w, y0 + 18]);
+      }
       if (tmp.z > 1 || alpha < 0.03) {
         if (it.shown !== false) {
           it.d.style.visibility = 'hidden';
@@ -2271,6 +2443,7 @@ export class AxonView extends ItemView {
     if (!this.model || !this.model.notes.length || !this.renderer) return;
     const now = performance.now();
     this.stopArp();
+    if (this.dive) this.exitDive({ fly: false });
     this.view = 'brain';
     this.syncPanels();
     const L = this.layout('brain');
@@ -2394,6 +2567,13 @@ export class AxonView extends ItemView {
 
   // ------------------------------------------------------- survol / clic
   pick() {
+    this.pickNote();
+    if (this.hover < 0 && this.mouse && !this.intro && this.view === 'brain' && this.cortexMorph > 0.95 && !this.tween) this.pickRegion();
+    else if (this.hover < 0 && this.mouse && !this.intro && FLAT_DIVE.has(this.view) && !this.tween && !this.camTween) this.pickGroupFlat();
+    else this.setHoverRegion(-1);
+  }
+
+  pickNote() {
     if (!this.model || this.intro || !this.mouse || this.notesAlpha < 0.3) return this.setHover(-1);
     const m = (this._pm = this._pm || new THREE.Matrix4());
     this.group.updateMatrixWorld();
@@ -2407,7 +2587,9 @@ export class AxonView extends ItemView {
     const N = this.model.notes.length;
     const only = this.searchActive && this.matchCount > 0;
     let best = -1;
-    let bestD = 13 * 13;
+    // Cerveau entier : il faut viser l'étoile de près (sinon le clic plonge dans la région).
+    const rad = this.view === 'brain' && this.cortexMorph > 0.5 ? (this.dive ? 9 : 5) : FLAT_DIVE.has(this.view) ? (this.dive ? 9 : 6) : 13;
+    let bestD = rad * rad;
     for (let i = 0; i < N; i++) {
       if ((only && !this.match[i]) || this.hidden[i]) continue;
       const x = c[i * 3];
@@ -2439,7 +2621,13 @@ export class AxonView extends ItemView {
       const col = [Math.min(1, c[i * 3] * 1.3 + 0.2), Math.min(1, c[i * 3 + 1] * 1.3 + 0.2), Math.min(1, c[i * 3 + 2] * 1.3 + 0.2)];
       this.ringMat.uniforms.uColor.value.setRGB(...col);
       this.tipLine.style.background = `rgb(${col.map((v) => Math.round(v * 255)).join(',')})`;
+      // Début du texte de la note (lu en arrière-plan, gardé en mémoire).
+      this.tipText.textContent = '';
+      this.noteSnippet(n).then((txt) => {
+        if (this.hover === i && this.tipText) this.tipText.textContent = txt;
+      });
     }
+    this.buildHoverLines(i);
     this.tooltip.classList.toggle('show', i >= 0);
     this.tipLine.classList.toggle('show', i >= 0);
     if (this.renderer) this.renderer.domElement.style.cursor = i >= 0 ? 'pointer' : '';
@@ -2535,6 +2723,21 @@ export class AxonView extends ItemView {
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // Clavier : flèches gauche / droite pour passer d'un dossier à l'autre, Entrée pour plonger dedans
+    // (pas quand un bouton ou un curseur a le focus : ils gardent leurs touches).
+    const tag = (e.target && e.target.tagName) || '';
+    const own = tag !== 'BUTTON' && tag !== 'INPUT' && tag !== 'TEXTAREA';
+    if (own && (e.key === 'ArrowRight' || e.key === 'ArrowLeft') && (this.view === 'brain' || FLAT_DIVE.has(this.view))) {
+      e.preventDefault();
+      this.kbStep(e.key === 'ArrowRight' ? 1 : -1);
+      return;
+    }
+    if (own && e.key === 'Enter' && this.kbRegion >= 0 && this.hoverRegion === this.kbRegion) {
+      e.preventDefault();
+      this.diveInto(this.kbRegion);
+      this.kbRegion = -1;
+      return;
+    }
     const k = parseInt(e.key, 10);
     if (k >= 1 && k <= VIEWS.length) {
       e.preventDefault();
@@ -2545,6 +2748,12 @@ export class AxonView extends ItemView {
     } else if (e.key === 'r' || e.key === 'R') {
       e.preventDefault();
       this.resetView();
+    } else if (e.key === 'Escape' && this.film) {
+      e.preventDefault();
+      this.stopFilm(true);
+    } else if (e.key === 'Escape' && this.dive && this.sel < 0) {
+      e.preventDefault();
+      this.diveUp();
     } else if (e.key === 'Escape' && (this.sel >= 0 || this.hl)) {
       e.preventDefault();
       this.clearHighlight();
@@ -2554,6 +2763,9 @@ export class AxonView extends ItemView {
     } else if (e.key === 'l' || e.key === 'L') {
       e.preventDefault();
       this.toggleArp();
+    } else if (e.key === 'v' || e.key === 'V') {
+      e.preventDefault();
+      this.toggleFilm();
     } else if (e.key === '/') {
       e.preventDefault();
       this.searchInput.focus();
@@ -2720,7 +2932,10 @@ export class AxonView extends ItemView {
       this.last = now;
       return;
     }
-    const dt = Math.min(0.05, (now - (this.last || now)) / 1000);
+    const rawDt = (now - (this.last || now)) / 1000;
+    // Jamais de temps négatif (horodatages d'images mélangés) : sinon les animations reculent d'un coup.
+    const dt = clamp(rawDt, 0, 0.05);
+    this.trackPerf(rawDt);
     this.last = now;
     const t = now / 1000;
 
@@ -2747,7 +2962,7 @@ export class AxonView extends ItemView {
     this.updateColors(now);
     this.updateRotation(dt, t);
     const s = this.settings;
-    this.group.scale.setScalar(1 + 0.018 * s.breathing * Math.sin(t * 0.9));
+    this.group.scale.setScalar(1 + (this.reduceMotion ? 0 : 0.018 * s.breathing * Math.sin(t * 0.9)));
     this.searchVal += (this.searchTarget - this.searchVal) * Math.min(1, dt * 6);
     // Interrupteurs Notes / Mémoire et curseur Silhouette : fondus doux.
     const kf = Math.min(1, dt * 5);
@@ -2760,41 +2975,99 @@ export class AxonView extends ItemView {
       const u = mat.uniforms;
       u.uTime.value = t;
       u.uBreath.value = s.breathing;
-      u.uDrift.value = this.drift * (0.4 + 0.6 * s.breathing);
+      u.uDrift.value = this.reduceMotion ? 0 : this.drift * (0.4 + 0.6 * s.breathing);
       u.uAlpha.value = (1 + this.flash * 0.9) * s.brightness;
     }
     this.noteMat.uniforms.uAlpha.value *= this.notesAlpha;
     this.noteMat.uniforms.uSize.value = s.pointSize * this.sizeMul * this.introPulse;
     this.noteMat.uniforms.uSearch.value = this.searchVal;
+    // Sur le cerveau, les notes deviennent des étoiles posées sur le cortex.
+    this.starVal = this.starVal || 0;
+    // Étoiles fines : sur le cerveau, la galaxie, et pendant une plongée dans une autre forme.
+    const wantStar = (this.view === 'brain' && this.cortexPoints) || this.view === 'galaxy' || this.view === 'micro' || (this.dive && this.dive.flat) ? 1 : 0;
+    this.starVal += (wantStar - this.starVal) * Math.min(1, dt * 3);
+    // Ce qui ne vaut que pour le cerveau (face cachée, normales des notes sur le cortex).
+    this.brainVal = this.brainVal || 0;
+    this.brainVal += ((this.view === 'brain' && this.cortexPoints ? 1 : 0) - this.brainVal) * Math.min(1, dt * 3);
+    this.noteMat.uniforms.uStar.value = this.starVal;
+    this.noteMat.uniforms.uOcc.value = this.brainVal * smoothstep(0.5, 0.05, this.anat);
+    this.noteMat.uniforms.uStarSize.value = this.starVal;
+    this.noteMat.uniforms.uNrmAmt.value = this.brainVal;
+    // Gros coffre : des milliers d'étoiles saturent le cerveau ; chacune brille un peu moins.
+    const dens = clamp(Math.sqrt(1800 / Math.max(1, this.model.notes.length)), 0.5, 1);
+    this.noteMat.uniforms.uAlpha.value *= 1 + (dens - 1) * this.starVal;
+    this.noteMat.uniforms.uSize.value *= 1 + (0.85 + 0.15 * dens - 1) * this.starVal;
+    if (this.starVal > 0.001) {
+      const cc = (this._cc = this._cc || new THREE.Vector3());
+      cc.set(0, this.cortexCenter[1], this.cortexCenter[2]).applyMatrix4(this.group.matrixWorld);
+      this.noteMat.uniforms.uCenterDist.value = cc.distanceTo(this.camera.position);
+    }
     this.dustMat.uniforms.uSize.value = (0.6 + 0.4 * s.pointSize) * (0.75 + 0.25 * this.sizeMul) * this.introPulse;
     this.dustMat.uniforms.uSearch.value = this.searchVal;
     this.dustMat.uniforms.uSearchFloor.value = this.hl ? 0.16 : 0.3;
     this.dustMat.uniforms.uAlpha.value *= 0.55 + 0.45 * s.dust;
-    this.dustMat.uniforms.uBody.value = smoothstep(0.06, 0.7, this.anat) * this.scaffoldVal;
-    this.dustMat.uniforms.uRecord.value = this.recAlpha;
+    // Pendant une plongée, le corps, la moelle et le squelette s'effacent : seule la région compte.
+    const diveHide = 1 - 0.94 * (this.focusAmt || 0);
+    this.dustMat.uniforms.uBody.value = smoothstep(0.06, 0.7, this.anat) * this.scaffoldVal * diveHide;
+    // Sur le cerveau, la moelle reste un filet discret (comme dans la vidéo) : ce sont les étoiles qui brillent.
+    this.dustMat.uniforms.uRecord.value = this.recAlpha * diveHide * (1 - 0.45 * this.starVal);
     // Lueur autour des notes : mêmes points, trois fois plus grands, très transparents.
     const glow = clamp(s.glow == null ? 0.5 : s.glow, 0, 1);
     const gu = this.glowMat.uniforms;
     this.glowPoints.visible = glow > 0.01 && this.notesAlpha > 0.01;
-    for (const k of ['uTime', 'uBreath', 'uDrift', 'uScale', 'uSearch']) gu[k].value = this.noteMat.uniforms[k].value;
+    this.noteMat.uniforms.uTwinkle.value = this.reduceMotion ? 0 : 1;
+    this.noteMat.uniforms.uPulse.value = this.reduceMotion ? 0 : 1;
+    // Teinte bleu glacé de la Galaxie (fondu en entrant et en sortant).
+    this.tintAmt = this.tintAmt || 0;
+    this.tintAmt += ((this.view === 'galaxy' ? 0.82 : 0) - this.tintAmt) * Math.min(1, dt * 2.5);
+    this.noteMat.uniforms.uTintAmt.value = this.tintAmt;
+    this.dustMat.uniforms.uTintAmt.value = this.tintAmt;
+    if (this.beadMat && this.beadMat.uniforms.uTintAmt) this.beadMat.uniforms.uTintAmt.value = this.tintAmt; // perles des liens
+    this.linkMat.color.setRGB(1 - 0.3 * this.tintAmt, 1 - 0.12 * this.tintAmt, 1);
+    if (this.orbitLines) {
+      this.orbitAlpha = this.orbitAlpha || 0;
+      this.orbitAlpha += ((this.view === 'galaxy' && !this.tween ? 1 : 0) - this.orbitAlpha) * Math.min(1, dt * 2.5);
+      this.orbitMat.opacity = 0.42 * this.orbitAlpha * Math.min(1.2, s.brightness);
+      this.orbitLines.visible = this.orbitMat.opacity > 0.003;
+      if (this.webLines) {
+        this.webMat.opacity = 0.3 * this.orbitAlpha * Math.min(1.2, s.brightness) * (1 - 0.7 * (this.focusAmt || 0));
+        this.webLines.visible = this.webMat.opacity > 0.003;
+      }
+    }
+    for (const k of ['uTime', 'uBreath', 'uDrift', 'uScale', 'uSearch', 'uOcc', 'uCenterDist', 'uStarSize', 'uTwinkle', 'uNrmAmt', 'uPulse', 'uTint', 'uTintAmt']) gu[k].value = this.noteMat.uniforms[k].value;
     gu.uSize.value = this.noteMat.uniforms.uSize.value * 3.4;
-    gu.uAlpha.value = this.noteMat.uniforms.uAlpha.value * 0.16 * glow;
+    // Sur le cerveau, un halo plus discret : l'ambiance reste sombre, seules les étoiles brillent.
+    gu.uAlpha.value = this.noteMat.uniforms.uAlpha.value * 0.16 * glow * (1 - 0.35 * this.starVal) * (1 - 0.55 * (this.focusAmt || 0));
     // Enveloppe en fil de fer : seulement sur le cerveau, quand le corps est visible, jamais pendant une transition.
     const wantShell = this.view === 'brain' && !this.tween ? 1 : 0;
     this.shellAlpha += (wantShell - this.shellAlpha) * Math.min(1, dt * (wantShell ? 2.5 : 8));
     if (this.shellLines) {
-      this.shellMat.opacity = 0.085 * this.shellAlpha * smoothstep(0.06, 0.7, this.anat) * this.scaffoldVal * Math.min(1.2, s.brightness);
+      this.shellMat.opacity = 0.085 * this.shellAlpha * smoothstep(0.06, 0.7, this.anat) * this.scaffoldVal * Math.min(1.2, s.brightness) * diveHide;
       this.shellLines.visible = this.shellMat.opacity > 0.002;
     }
     // Squelette et nerfs : curseur Squelette, avec le corps (Body) et sur la forme Cerveau seulement.
     this.skelVal = this.skelVal == null ? clamp(s.skeleton == null ? 0.7 : s.skeleton, 0, 1) : this.skelVal;
     this.skelVal += (clamp(s.skeleton == null ? 0.7 : s.skeleton, 0, 1) - this.skelVal) * kf;
     const skelBody = smoothstep(0.06, 0.7, this.anat) * this.skelVal;
-    this.dustMat.uniforms.uSkel.value = skelBody;
+    this.dustMat.uniforms.uSkel.value = skelBody * diveHide;
     if (this.skelLines) {
-      this.skelMat.opacity = 0.22 * this.shellAlpha * skelBody * Math.min(1.2, s.brightness);
+      // Les traits ne servent plus que de fil fin : ce sont les grains qui dessinent les os.
+      this.skelMat.opacity = 0.16 * this.shellAlpha * skelBody * Math.min(1.2, s.brightness) * diveHide;
       this.skelLines.visible = this.skelMat.opacity > 0.003;
     }
+    if (this.boneDust) {
+      const bu = this.boneMat.uniforms;
+      bu.uAlpha.value = 0.75 * this.shellAlpha * skelBody * Math.min(1.2, s.brightness) * diveHide;
+      bu.uScale.value = this.noteMat.uniforms.uScale.value;
+      bu.uSize.value = 0.32 * (0.7 + 0.3 * s.pointSize);
+      // Os ivoire, à peine teinté par la couleur de la scène.
+      const dcb = this.colorModeEff() === 'mono' ? this.monoBase() : dustColor(this.palette());
+      bu.uColor.value.set(dcb[0] * 0.18 + 0.78, dcb[1] * 0.18 + 0.75, dcb[2] * 0.18 + 0.7);
+      this.boneDust.visible = bu.uAlpha.value > 0.003;
+    }
+    this.updateCortex(dt, t);
+    // Plongée dans une autre forme : même fondu (halo, corps) qu'avec le cerveau.
+    if (!(this.cortexPoints && this.cortexPoints.visible)) this.focusAmt += ((this.dive ? 1 : 0) - this.focusAmt) * Math.min(1, dt * 4);
     this.linkMat.opacity =
       this.intro || !s.links
         ? 0
@@ -2808,7 +3081,7 @@ export class AxonView extends ItemView {
       // Plusieurs teintes qui s'additionnent virent vite au blanc : plus discret qu'en une seule couleur.
       const fibBase = this.colorModeEff() === 'mono' ? 0.13 : 0.05;
       this.fiberMat.opacity =
-        fibBase * this.fiberAlpha * Math.min(1.2, s.brightness) * this.notesAlpha * (1 - 0.85 * this.searchVal) * (0.4 + 0.6 * clamp(s.linkOpacity * 2.5, 0, 1));
+        fibBase * (1 - 0.55 * this.starVal) * diveHide * this.fiberAlpha * Math.min(1.2, s.brightness) * this.notesAlpha * (1 - 0.85 * this.searchVal) * (0.4 + 0.6 * clamp(s.linkOpacity * 2.5, 0, 1));
       this.fiberLines.visible = this.fiberMat.opacity > 0.003;
     }
     const linesShown = this.linkLines.visible || (this.fiberLines && this.fiberLines.visible);
@@ -2830,11 +3103,17 @@ export class AxonView extends ItemView {
     this.updateRing();
     this.renderer.render(this.scene, this.camera);
     this.placeTooltip();
+    this.placeRegionTip();
+    this.updateDiveLines(dt);
+    this.updateHoverLines(dt);
+    this.updateWaves(dt);
+    if (this.film) this.filmFrame(now);
     this.updateLabels(now);
   }
 
   destroy() {
     if (this.destroyed) return;
+    if (this.film) this.stopFilm(false);
     this.setFocus(false);
     this.destroyed = true;
     if (this.raf && this.win) this.win.cancelAnimationFrame(this.raf);
@@ -2842,10 +3121,11 @@ export class AxonView extends ItemView {
     if (this.relayoutSoon) this.relayoutSoon.cancel();
     if (this.ro) this.ro.disconnect();
     if (this.controls) this.controls.dispose();
-    for (const o of [this.notePoints, this.dustPoints, this.linkLines, this.ring, this.beads, this.shellLines, this.fiberLines, this.skelLines]) if (o) o.geometry.dispose();
-    for (const m of [this.noteMat, this.dustMat, this.linkMat, this.ringMat, this.beadMat, this.glowMat, this.shellMat, this.fiberMat, this.skelMat]) if (m) m.dispose();
+    for (const o of [this.notePoints, this.dustPoints, this.linkLines, this.ring, this.beads, this.shellLines, this.fiberLines, this.skelLines, this.cortexPoints, this.diveLines, this.hoverLines, this.wavePoints, this.orbitLines, this.webLines, this.boneDust]) if (o) o.geometry.dispose();
+    for (const m of [this.noteMat, this.dustMat, this.linkMat, this.ringMat, this.beadMat, this.glowMat, this.shellMat, this.fiberMat, this.skelMat, this.cortexMat, this.diveMat, this.hoverMat, this.waveMat, this.orbitMat, this.webMat, this.boneMat]) if (m) m.dispose();
     if (this.cloudTex) this.cloudTex.dispose();
     if (this.cloudGroup) for (const c of this.cloudGroup.children) c.material.dispose();
+    if (this.hazeGroup) for (const c of this.hazeGroup.children) c.material.dispose();
     if (this.renderer) {
       this.renderer.dispose();
       this.renderer.forceContextLoss();
@@ -2854,3 +3134,6 @@ export class AxonView extends ItemView {
     this.contentEl.replaceChildren();
   }
 }
+
+installBrainView(AxonView);
+installFilm(AxonView);

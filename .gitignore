@@ -1,0 +1,5 @@
+node_modules/
+harness/bundle.js
+harness/shots/
+harness/tmp/
+*.log

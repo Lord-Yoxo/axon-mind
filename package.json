@@ -1,10 +1,11 @@
 {
   "name": "axon-mind",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "private": true,
   "description": "Axon Mind Obsidian plugin (sources in src/, main.js is generated).",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node test/run.mjs"
   },
   "devDependencies": {
     "esbuild": "0.24.2",
