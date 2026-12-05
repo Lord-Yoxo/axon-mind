@@ -7,7 +7,22 @@ import path from 'node:path';
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const nodePaths = process.env.C3D_NODE_PATH ? [process.env.C3D_NODE_PATH] : [];
 
+// Le calcul du cerveau tourne dans un fil séparé : son code est compilé à part puis glissé dans main.js.
+const workerOut = await esbuild.build({
+  entryPoints: [path.join(dir, 'src/cortex-worker.js')],
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'es2020',
+  minify: true,
+  legalComments: 'none',
+  write: false,
+  logLevel: 'warning',
+});
+const workerSrc = workerOut.outputFiles[0].text;
+
 await esbuild.build({
+  define: { __CORTEX_WORKER__: JSON.stringify(workerSrc) },
   entryPoints: [path.join(dir, 'src/main.js')],
   outfile: path.join(dir, 'main.js'),
   bundle: true,

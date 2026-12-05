@@ -6,6 +6,7 @@ import { VIEWS } from './layouts.js';
 import { migrateSettings } from './settings.js';
 import { setLang, t } from './i18n.js';
 import { debounce } from './util.js';
+import { stopCortexWorker } from './cortex-async.js';
 
 export default class AxonPlugin extends Plugin {
   async onload() {
@@ -64,6 +65,7 @@ export default class AxonPlugin extends Plugin {
   }
 
   onunload() {
+    stopCortexWorker();
     if (this.saveSettingsSoon) this.saveSettingsSoon.cancel();
   }
 
@@ -137,6 +139,21 @@ class AxonSettingTab extends PluginSettingTab {
           this.plugin.saveSettingsSoon();
           for (const view of this.plugin.views()) view.syncSettingsUI();
         })
+      );
+
+    new Setting(containerEl)
+      .setName(t('motionName'))
+      .setDesc(t('motionDesc'))
+      .addDropdown((d) =>
+        d
+          .addOption('auto', t('motion.auto'))
+          .addOption('full', t('motion.full'))
+          .addOption('reduced', t('motion.reduced'))
+          .setValue(['auto', 'full', 'reduced'].includes(s.motion) ? s.motion : 'auto')
+          .onChange((v) => {
+            s.motion = v;
+            this.plugin.saveSettingsSoon();
+          })
       );
 
     new Setting(containerEl)
